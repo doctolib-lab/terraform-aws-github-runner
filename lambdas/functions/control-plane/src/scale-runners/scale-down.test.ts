@@ -728,6 +728,29 @@ describe('Scale down runners', () => {
             expect(allCalledIds).not.toContain(notTerminated.instanceId);
           }
         });
+
+        it(`Should not let a busy runner use an idle slot with ${evictionStrategy} eviction strategy`, async () => {
+          // setup
+          const busyRunnerTime =
+            evictionStrategy === 'oldest_first'
+              ? MINIMUM_TIME_RUNNING_IN_MINUTES + 1
+              : MINIMUM_TIME_RUNNING_IN_MINUTES + 5;
+          const runners = [
+            createRunnerTestData('busy-1', type, busyRunnerTime, true, false, false),
+            createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 3, true, false, false),
+          ];
+
+          mockOctokit.paginate.mockResolvedValue(
+            runners.map((r) => ({ id: r.instanceId, name: r.instanceId, busy: r.instanceId.includes('busy') })),
+          );
+          mockAwsRunners(runners);
+
+          // act
+          await scaleDown();
+
+          // assert
+          expect(mockTerminateRunners).not.toHaveBeenCalled();
+        });
       });
     });
   });
