@@ -220,7 +220,9 @@ async function evaluateAndRemoveRunners(
       );
       if (ghRunnersFiltered.length) {
         if (runnerMinimumTimeExceeded(ec2Runner)) {
-          if (idleCounter > 0) {
+          // A busy runner is never removed, so it must not use up an idle slot.
+          const busy = ghRunnersFiltered.some((ghRunner) => ghRunner.busy === true);
+          if (idleCounter > 0 && !busy) {
             idleCounter--;
             logger.info(`Runner '${ec2Runner.instanceId}' will be kept idle.`);
           } else {
