@@ -1,43 +1,59 @@
 import { publishMessage } from '../aws/sqs';
 import { publishRetryMessage, checkAndRetryJob } from './job-retry';
-import { ActionRequestMessage, ActionRequestMessageRetry } from './scale-up';
+import type { ActionRequestMessage, ActionRequestMessageRetry } from './types';
 import { getOctokit } from '../github/octokit';
+import { jobRetryCheck } from '../lambda';
 import { Octokit } from '@octokit/rest';
-import { mocked } from 'jest-mock';
 import { createSingleMetric } from '@aws-github-runner/aws-powertools-util';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import type { SQSRecord } from 'aws-lambda';
 
-jest.mock('../aws/sqs');
-
-jest.mock('@aws-github-runner/aws-powertools-util', () => ({
-  ...jest.requireActual('@aws-github-runner/aws-powertools-util'),
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  createSingleMetric: jest.fn((name: string, unit: string, value: number, dimensions?: Record<string, string>) => {
-    return {
-      addMetadata: jest.fn(),
-    };
-  }),
+vi.mock('../aws/sqs', async () => ({
+  publishMessage: vi.fn(),
 }));
+
+vi.mock('@aws-github-runner/aws-powertools-util', async () => {
+  // This is a workaround for TypeScript's type checking
+  // Use vi.importActual with a type assertion to avoid spread operator type error
+  const actual = (await vi.importActual(
+    '@aws-github-runner/aws-powertools-util',
+  )) as typeof import('@aws-github-runner/aws-powertools-util');
+
+  return {
+    ...actual,
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    createSingleMetric: vi.fn((name: string, unit: string, value: number, dimensions?: Record<string, string>) => {
+      return {
+        addMetadata: vi.fn(),
+      };
+    }),
+  };
+});
 
 const cleanEnv = process.env;
 
 beforeEach(() => {
-  jest.clearAllMocks();
+  vi.clearAllMocks();
   process.env = { ...cleanEnv };
 });
 
 const mockOctokit = {
   actions: {
-    getJobForWorkflowRun: jest.fn(),
+    getJobForWorkflowRun: vi.fn(),
   },
 };
 
-jest.mock('@octokit/rest', () => ({
-  Octokit: jest.fn().mockImplementation(() => mockOctokit),
+vi.mock('@octokit/rest', async () => ({
+  Octokit: vi.fn().mockImplementation(function () {
+    return mockOctokit;
+  }),
 }));
-jest.mock('../github/octokit');
+vi.mock('../github/octokit', async () => ({
+  getOctokit: vi.fn(),
+}));
 
-const mockCreateOctokitClient = mocked(getOctokit, { shallow: false });
-mockCreateOctokitClient.mockResolvedValue(new (Octokit as jest.MockedClass<typeof Octokit>)());
+const mockCreateOctokitClient = vi.mocked(getOctokit);
+mockCreateOctokitClient.mockResolvedValue(new Octokit());
 
 describe('Test job retry publish message', () => {
   const data = [
@@ -74,7 +90,7 @@ describe('Test job retry publish message', () => {
       id: 0,
       installationId: 0,
       repositoryName: 'test',
-      repositoryOwner: 'philips-labs',
+      repositoryOwner: 'github-aws-runners',
       repoOwnerType: 'Organization',
       retryCounter: input.retryCounter,
     };
@@ -112,7 +128,7 @@ describe('Test job retry publish message', () => {
       id: 0,
       installationId: 0,
       repositoryName: 'test',
-      repositoryOwner: 'philips-labs',
+      repositoryOwner: 'github-aws-runners',
       repoOwnerType: 'Organization',
     };
 
@@ -136,7 +152,7 @@ describe(`Test job retry check`, () => {
       id: 0,
       installationId: 0,
       repositoryName: 'test',
-      repositoryOwner: 'philips-labs',
+      repositoryOwner: 'github-aws-runners',
       repoOwnerType: 'Organization',
       retryCounter: 0,
     };
@@ -171,7 +187,7 @@ describe(`Test job retry check`, () => {
       id: 0,
       installationId: 0,
       repositoryName: 'test',
-      repositoryOwner: 'philips-labs',
+      repositoryOwner: 'github-aws-runners',
       repoOwnerType: 'Organization',
       retryCounter: 1,
     };
@@ -213,7 +229,7 @@ describe(`Test job retry check`, () => {
       id: 0,
       installationId: 0,
       repositoryName: 'test',
-      repositoryOwner: 'philips-labs',
+      repositoryOwner: 'github-aws-runners',
       repoOwnerType: 'Organization',
       retryCounter: 0,
     };
@@ -242,7 +258,7 @@ describe(`Test job retry check`, () => {
       id: 0,
       installationId: 0,
       repositoryName: 'test',
-      repositoryOwner: 'philips-labs',
+      repositoryOwner: 'github-aws-runners',
       repoOwnerType: 'Organization',
       retryCounter: 0,
     };
@@ -253,5 +269,155 @@ describe(`Test job retry check`, () => {
 
     // assert
     expect(publishMessage).not.toHaveBeenCalled();
+  });
+});
+
+describe('Test job retry handler (batch processing)', () => {
+  const context = {
+    requestId: 'request-id',
+    functionName: 'function-name',
+    functionVersion: 'function-version',
+    invokedFunctionArn: 'invoked-function-arn',
+    memoryLimitInMB: '128',
+    awsRequestId: 'aws-request-id',
+    logGroupName: 'log-group-name',
+    logStreamName: 'log-stream-name',
+    remainingTimeInMillis: () => 30000,
+    done: () => {},
+    fail: () => {},
+    succeed: () => {},
+    getRemainingTimeInMillis: () => 30000,
+    callbackWaitsForEmptyEventLoop: false,
+  };
+
+  function createSQSRecord(messageId: string): SQSRecord {
+    return {
+      messageId,
+      receiptHandle: 'receipt-handle',
+      body: JSON.stringify({
+        eventType: 'workflow_job',
+        id: 123,
+        installationId: 456,
+        repositoryName: 'test-repo',
+        repositoryOwner: 'test-owner',
+        repoOwnerType: 'Organization',
+        retryCounter: 0,
+      }),
+      attributes: {
+        ApproximateReceiveCount: '1',
+        SentTimestamp: '1234567890',
+        SenderId: 'sender-id',
+        ApproximateFirstReceiveTimestamp: '1234567891',
+      },
+      messageAttributes: {},
+      md5OfBody: 'md5',
+      eventSource: 'aws:sqs',
+      eventSourceARN: 'arn:aws:sqs:region:account:queue',
+      awsRegion: 'us-east-1',
+    };
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    process.env.ENABLE_ORGANIZATION_RUNNERS = 'true';
+    process.env.JOB_QUEUE_SCALE_UP_URL = 'https://sqs.example.com/queue';
+  });
+
+  it('acknowledges unsupported events without authentication or publication', async () => {
+    const record = createSQSRecord('unsupported');
+    record.body = JSON.stringify({ ...JSON.parse(record.body), eventType: 'check_run' });
+    await expect(jobRetryCheck({ Records: [record] }, context)).resolves.toEqual({ batchItemFailures: [] });
+    expect(getOctokit).not.toHaveBeenCalled();
+    expect(mockOctokit.actions.getJobForWorkflowRun).not.toHaveBeenCalled();
+    expect(publishMessage).not.toHaveBeenCalled();
+  });
+
+  it('acknowledges unsupported events while retrying only transient failures in a mixed batch', async () => {
+    const unsupported = createSQSRecord('unsupported');
+    unsupported.body = JSON.stringify({ ...JSON.parse(unsupported.body), eventType: 'check_run' });
+    mockOctokit.actions.getJobForWorkflowRun
+      .mockRejectedValueOnce({ status: 502, message: 'Bad gateway' })
+      .mockResolvedValueOnce({ data: { status: 'queued' }, headers: {} });
+    await expect(
+      jobRetryCheck({ Records: [unsupported, createSQSRecord('failed'), createSQSRecord('queued')] }, context),
+    ).resolves.toEqual({ batchItemFailures: [{ itemIdentifier: 'failed' }] });
+    expect(getOctokit).toHaveBeenCalledTimes(2);
+    expect(publishMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([400, 401, 403, 404, 410, 422])('acknowledges permanent GitHub status %s', async (status) => {
+    vi.mocked(getOctokit).mockRejectedValueOnce({ status, message: 'Denied' });
+    mockOctokit.actions.getJobForWorkflowRun.mockRejectedValueOnce({ status, message: 'Denied' });
+    await expect(
+      jobRetryCheck({ Records: [createSQSRecord('auth'), createSQSRecord('status')] }, context),
+    ).resolves.toEqual({ batchItemFailures: [] });
+    expect(publishMessage).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { status: 429 },
+    { status: 403, message: 'secondary rate limit' },
+    { status: 403, response: { headers: { 'x-ratelimit-remaining': '0' } } },
+    { status: 403, response: { headers: { 'retry-after': '60' } } },
+  ])('retains rate-limited records for redelivery', async (error) => {
+    mockOctokit.actions.getJobForWorkflowRun.mockRejectedValueOnce(error);
+    await expect(jobRetryCheck({ Records: [createSQSRecord('limited')] }, context)).resolves.toEqual({
+      batchItemFailures: [{ itemIdentifier: 'limited' }],
+    });
+  });
+
+  it('should handle multiple records in a single batch', async () => {
+    mockOctokit.actions.getJobForWorkflowRun.mockImplementation(() => ({
+      data: {
+        status: 'queued',
+      },
+      headers: {},
+    }));
+
+    const event = {
+      Records: [createSQSRecord('msg-1'), createSQSRecord('msg-2'), createSQSRecord('msg-3')],
+    };
+
+    await expect(jobRetryCheck(event, context)).resolves.not.toThrow();
+    expect(publishMessage).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([new Error('Request timed out'), { status: 502, message: 'Bad gateway' }])(
+    'retains a failed queued-job check for redelivery without republishing successful records',
+    async (error) => {
+      mockOctokit.actions.getJobForWorkflowRun
+        .mockResolvedValueOnce({ data: { status: 'queued' }, headers: {} })
+        .mockRejectedValueOnce(error)
+        .mockResolvedValue({ data: { status: 'queued' }, headers: {} });
+      const records = [createSQSRecord('msg-1'), createSQSRecord('msg-2'), createSQSRecord('msg-3')];
+      await expect(jobRetryCheck({ Records: records }, context)).resolves.toEqual({
+        batchItemFailures: [{ itemIdentifier: 'msg-2' }],
+      });
+      expect(publishMessage).toHaveBeenCalledTimes(2);
+      await expect(jobRetryCheck({ Records: [records[1]] }, context)).resolves.toEqual({ batchItemFailures: [] });
+      expect(publishMessage).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it('should continue processing other records when one fails', async () => {
+    mockCreateOctokitClient
+      .mockResolvedValueOnce(new Octokit()) // First record succeeds
+      .mockRejectedValueOnce(new Error('API error')) // Second record fails
+      .mockResolvedValueOnce(new Octokit()); // Third record succeeds
+
+    mockOctokit.actions.getJobForWorkflowRun.mockImplementation(() => ({
+      data: {
+        status: 'queued',
+      },
+      headers: {},
+    }));
+
+    const event = {
+      Records: [createSQSRecord('msg-1'), createSQSRecord('msg-2'), createSQSRecord('msg-3')],
+    };
+
+    await expect(jobRetryCheck(event, context)).resolves.toEqual({ batchItemFailures: [{ itemIdentifier: 'msg-2' }] });
+    // There were two successful calls to publishMessage
+    expect(publishMessage).toHaveBeenCalledTimes(2);
   });
 });

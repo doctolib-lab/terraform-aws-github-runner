@@ -4,17 +4,26 @@ import 'aws-sdk-client-mock-jest';
 import { handle } from './termination';
 import { BidEvictedDetail, BidEvictedEvent } from './types';
 import { metricEvent } from './metric-event';
-import { mocked } from 'jest-mock';
+import { deregisterRunner } from './deregister';
+
 import { getInstances } from './ec2';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 
-jest.mock('./metric-event', () => ({
-  metricEvent: jest.fn(),
+vi.mock('./metric-event', () => ({
+  metricEvent: vi.fn(),
 }));
 
-jest.mock('./ec2', () => ({
-  ...jest.requireActual('./ec2'),
-  getInstances: jest.fn(),
+vi.mock('./deregister', () => ({
+  deregisterRunner: vi.fn(),
 }));
+
+vi.mock('./ec2', async (importOriginal) => {
+  const actual = await importOriginal();
+  return {
+    ...actual,
+    getInstances: vi.fn(),
+  };
+});
 
 mockClient(EC2Client);
 
@@ -23,6 +32,8 @@ const config = {
   createSpotTerminationMetric: true,
   tagFilters: { 'ghr:environment': 'test' },
   prefix: 'runners',
+  enableRunnerDeregistration: true,
+  ghesApiUrl: '',
 };
 
 const event: BidEvictedEvent<BidEvictedDetail> = {
@@ -75,34 +86,40 @@ const instance: Instance = {
 
 describe('handle termination warning', () => {
   beforeEach(() => {
-    jest.clearAllMocks();
+    vi.clearAllMocks();
   });
 
   it('should log and create an metric', async () => {
-    mocked(getInstances).mockResolvedValue([instance]);
+    vi.mocked(getInstances).mockResolvedValue([instance]);
     await handle(event, config);
 
     expect(metricEvent).toHaveBeenCalled();
     expect(metricEvent).toHaveBeenCalledWith(instance, event, 'SpotTermination', expect.anything());
+    expect(deregisterRunner).toHaveBeenCalledWith(instance, config);
   });
 
   it('should log details and not create a metric', async () => {
-    mocked(getInstances).mockResolvedValue([instance]);
+    vi.mocked(getInstances).mockResolvedValue([instance]);
 
-    await handle(event, { ...config, createSpotTerminationMetric: false });
+    const noMetricConfig = { ...config, createSpotTerminationMetric: false };
+    await handle(event, noMetricConfig);
     expect(metricEvent).toHaveBeenCalledWith(instance, event, undefined, expect.anything());
+    expect(deregisterRunner).toHaveBeenCalledWith(instance, noMetricConfig);
   });
 
   it('should not create a metric if filter not matched.', async () => {
-    mocked(getInstances).mockResolvedValue([instance]);
+    vi.mocked(getInstances).mockResolvedValue([instance]);
 
     await handle(event, {
       createSpotWarningMetric: false,
       createSpotTerminationMetric: true,
       tagFilters: { 'ghr:environment': '_NO_MATCH_' },
       prefix: 'runners',
+      enableRunnerDeregistration: true,
+      ghesApiUrl: '',
     });
 
     expect(metricEvent).not.toHaveBeenCalled();
+    expect(deregisterRunner).not.toHaveBeenCalled();
   });
 });

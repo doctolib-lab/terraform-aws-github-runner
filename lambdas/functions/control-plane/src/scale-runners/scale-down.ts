@@ -1,99 +1,232 @@
+import { installationScope } from '../github/installation-scope';
 import { Octokit } from '@octokit/rest';
+import { withAppFailover } from '../github/app-failover';
+import { Endpoints } from '@octokit/types';
+import { RequestError } from '@octokit/request-error';
 import { createChildLogger } from '@aws-github-runner/aws-powertools-util';
+import { resolveComputeProviderType } from '@aws-github-runner/compute-providers/provider-types';
 import moment from 'moment';
 
-import { createGithubAppAuth, createGithubInstallationAuth, createOctokitClient } from '../github/auth';
-import { bootTimeExceeded, listEC2Runners, tag, terminateRunner } from './../aws/runners';
-import { RunnerInfo, RunnerList } from './../aws/runners.d';
+import {
+  createGithubAppAuth,
+  createGithubInstallationAuth,
+  createOctokitClient,
+  getStoredInstallationId,
+} from '../github/auth';
+import { controlPlaneProviderRegistry } from '../control-plane-providers';
 import { GhRunners, githubCache } from './cache';
-import { ScalingDownConfig, getEvictionStrategy, getIdleRunnerCount } from './scale-down-config';
-import { metricGitHubAppRateLimit } from '../github/rate-limit';
+import { ScalingDownConfigList, getEvictionStrategy, getIdleRunnerCount } from './scale-down-config';
+import { getGitHubEnterpriseApiUrl } from './github-runner';
+import type { RunnerInfo, ScaleDownComputeProvider } from './types';
 
 const logger = createChildLogger('scale-down');
 
-async function getOrCreateOctokit(runner: RunnerInfo): Promise<Octokit> {
-  const key = runner.owner;
+type OrgRunnerList = Endpoints['GET /orgs/{org}/actions/runners']['response']['data']['runners'];
+type RepoRunnerList = Endpoints['GET /repos/{owner}/{repo}/actions/runners']['response']['data']['runners'];
+type RunnerState = OrgRunnerList[number] | RepoRunnerList[number];
+
+class VerificationDeadlineError extends Error {}
+
+function requireTime(remainingTime: () => number): void {
+  if (remainingTime() < 10000) throw new VerificationDeadlineError('Insufficient time to complete GitHub verification');
+}
+
+function guardRequests(client: Octokit, remainingTime: () => number): void {
+  client.hook.wrap('request', async (request, options) => {
+    requireTime(remainingTime);
+    return request(options);
+  });
+}
+
+async function getOrCreateOctokit(runner: RunnerInfo, remainingTime: () => number): Promise<Octokit> {
+  requireTime(remainingTime);
+  const { ghesApiUrl } = getGitHubEnterpriseApiUrl();
+  const scope = installationScope(ghesApiUrl, runner.owner);
+  requireTime(remainingTime);
+  const ghAuthPre = await createGithubAppAuth(undefined, ghesApiUrl, undefined, undefined, scope);
+  // Select before cache lookup so exhausted Apps do not pin an owner to a client.
+  const key = `${ghAuthPre.appIndex ?? 0}:${runner.type}:${runner.owner}`;
   const cachedOctokit = githubCache.clients.get(key);
-
-  if (cachedOctokit) {
-    logger.debug(`[createGitHubClientForRunner] Cache hit for ${key}`);
-    return cachedOctokit;
-  }
-
-  logger.debug(`[createGitHubClientForRunner] Cache miss for ${key}`);
-  const ghesBaseUrl = process.env.GHES_URL;
-  let ghesApiUrl = '';
-  if (ghesBaseUrl) {
-    ghesApiUrl = `${ghesBaseUrl}/api/v3`;
-  }
-  const ghAuthPre = await createGithubAppAuth(undefined, ghesApiUrl);
-  const githubClientPre = await createOctokitClient(ghAuthPre.token, ghesApiUrl);
-
-  const installationId =
-    runner.type === 'Org'
-      ? (
-          await githubClientPre.apps.getOrgInstallation({
-            org: runner.owner,
-          })
-        ).data.id
-      : (
-          await githubClientPre.apps.getRepoInstallation({
-            owner: runner.owner.split('/')[0],
-            repo: runner.owner.split('/')[1],
-          })
-        ).data.id;
-  const ghAuth = await createGithubInstallationAuth(installationId, ghesApiUrl);
-  const octokit = await createOctokitClient(ghAuth.token, ghesApiUrl);
+  if (cachedOctokit) return cachedOctokit;
+  const octokit = await withAppFailover(
+    ghAuthPre.appIndex,
+    async (appIdx) => {
+      requireTime(remainingTime);
+      // Use the pre-configured installation ID when available (avoids an API call).
+      let installationId = await getStoredInstallationId(appIdx);
+      if (installationId === undefined) {
+        requireTime(remainingTime);
+        const githubClientPre = await createOctokitClient(
+          (appIdx === ghAuthPre.appIndex ? ghAuthPre : await createGithubAppAuth(undefined, ghesApiUrl, appIdx)).token,
+          ghesApiUrl,
+          appIdx,
+        );
+        guardRequests(githubClientPre, remainingTime);
+        requireTime(remainingTime);
+        installationId =
+          runner.type === 'Org'
+            ? (
+                await githubClientPre.apps.getOrgInstallation({
+                  org: runner.owner,
+                })
+              ).data.id
+            : (
+                await githubClientPre.apps.getRepoInstallation({
+                  owner: runner.owner.split('/')[0],
+                  repo: runner.owner.split('/')[1],
+                })
+              ).data.id;
+      }
+      requireTime(remainingTime);
+      const ghAuth = await createGithubInstallationAuth(installationId, ghesApiUrl, appIdx);
+      requireTime(remainingTime);
+      const client = await createOctokitClient(ghAuth.token, ghesApiUrl, appIdx);
+      guardRequests(client, remainingTime);
+      return client;
+    },
+    undefined,
+    scope,
+  );
   githubCache.clients.set(key, octokit);
 
   return octokit;
 }
 
-async function getGitHubRunnerBusyState(client: Octokit, ec2runner: RunnerInfo, runnerId: number): Promise<boolean> {
-  const state =
-    ec2runner.type === 'Org'
-      ? await client.actions.getSelfHostedRunnerForOrg({
-          runner_id: runnerId,
-          org: ec2runner.owner,
-        })
-      : await client.actions.getSelfHostedRunnerForRepo({
-          runner_id: runnerId,
-          owner: ec2runner.owner.split('/')[0],
-          repo: ec2runner.owner.split('/')[1],
-        });
+async function getGitHubSelfHostedRunnerState(
+  client: Octokit,
+  runner: RunnerInfo,
+  runnerId: number,
+  remainingTime: () => number,
+): Promise<RunnerState | null> {
+  try {
+    const state =
+      runner.type === 'Org'
+        ? await client.actions.getSelfHostedRunnerForOrg({
+            runner_id: runnerId,
+            org: runner.owner,
+          })
+        : await client.actions.getSelfHostedRunnerForRepo({
+            runner_id: runnerId,
+            owner: runner.owner.split('/')[0],
+            repo: runner.owner.split('/')[1],
+          });
 
-  logger.info(`Runner '${ec2runner.instanceId}' - GitHub Runner ID '${runnerId}' - Busy: ${state.data.busy}`);
-
-  metricGitHubAppRateLimit(state.headers);
-
-  return state.data.busy;
+    return state.data;
+  } catch (error) {
+    if (error instanceof RequestError && error.status === 404) {
+      // Failover may select a different App for each request. Confirm absence
+      // through a complete accessible listing, rather than just proving that
+      // another App can access the owner after the first App returned 404.
+      for (let page = 1; ; page++) {
+        requireTime(remainingTime);
+        const access =
+          runner.type === 'Org'
+            ? await client.actions.listSelfHostedRunnersForOrg({ org: runner.owner, per_page: 100, page })
+            : await client.actions.listSelfHostedRunnersForRepo({
+                owner: runner.owner.split('/')[0],
+                repo: runner.owner.split('/')[1],
+                per_page: 100,
+                page,
+              });
+        requireTime(remainingTime);
+        const registered = access.data.runners.find((candidate) => candidate.id === runnerId);
+        if (registered) return registered;
+        if (access.data.runners.length < 100) break;
+      }
+      logger.info(`Runner '${runner.id}' with GitHub Runner ID '${runnerId}' not found on GitHub (404)`);
+      return null;
+    }
+    throw error;
+  }
 }
 
-async function listGitHubRunners(runner: RunnerInfo): Promise<GhRunners> {
-  const key = runner.owner as string;
-  const cachedRunners = githubCache.runners.get(key);
-  if (cachedRunners) {
-    logger.debug(`[listGithubRunners] Cache hit for ${key}`);
-    return cachedRunners;
+async function getGitHubRunnerBusyState(
+  client: Octokit,
+  runner: RunnerInfo,
+  runnerId: number,
+  remainingTime: () => number,
+): Promise<boolean> {
+  const state = await getGitHubSelfHostedRunnerState(client, runner, runnerId, remainingTime);
+  if (state === null) {
+    logger.info(`Runner '${runner.id}' - GitHub Runner ID '${runnerId}' - Not found on GitHub, treating as not busy`);
+    return false;
   }
+  logger.info(`Runner '${runner.id}' - GitHub Runner ID '${runnerId}' - Busy: ${state.busy}`);
+  return state.busy;
+}
 
-  logger.debug(`[listGithubRunners] Cache miss for ${key}`);
-  const client = await getOrCreateOctokit(runner);
-  const runners =
-    runner.type === 'Org'
-      ? await client.paginate(client.actions.listSelfHostedRunnersForOrg, {
-          org: runner.owner,
-          per_page: 100,
-        })
-      : await client.paginate(client.actions.listSelfHostedRunnersForRepo, {
-          owner: runner.owner.split('/')[0],
-          repo: runner.owner.split('/')[1],
-          per_page: 100,
-        });
-  githubCache.runners.set(key, runners);
-  logger.debug(`[listGithubRunners] Cache set for ${key}`);
-  logger.debug(`[listGithubRunners] Runners: ${JSON.stringify(runners)}`);
-  return runners;
+function hasGitHubRunnerId(runner: RunnerInfo): boolean {
+  return /^[1-9]\d*$/.test(runner.githubRunnerId ?? '') && Number.isSafeInteger(Number(runner.githubRunnerId));
+}
+
+function matchesRunner(runner: RunnerInfo, registered: { id: number; name: string }): boolean {
+  if (hasGitHubRunnerId(runner)) return registered.id === Number(runner.githubRunnerId);
+  if (runner.githubRunnerName !== undefined) return registered.name === runner.githubRunnerName;
+  return registered.name.endsWith(runner.id);
+}
+
+class UnverifiableRunnerError extends Error {}
+
+async function listGitHubRunners(
+  runner: RunnerInfo,
+  computeProvider: ScaleDownComputeProvider,
+  remainingTime: () => number,
+): Promise<GhRunners> {
+  if (computeProvider.listPage && !hasGitHubRunnerId(runner) && runner.githubRunnerName === undefined) {
+    throw new UnverifiableRunnerError(`Runner '${runner.id}' has no trusted GitHub identity; retaining instance`);
+  }
+  const client = await getOrCreateOctokit(runner, remainingTime);
+  requireTime(remainingTime);
+  if (hasGitHubRunnerId(runner)) {
+    const state = await getGitHubSelfHostedRunnerState(client, runner, Number(runner.githubRunnerId), remainingTime);
+    return state ? [state] : [];
+  }
+  if (runner.githubRunnerName !== undefined) {
+    const owner =
+      runner.type === 'Org'
+        ? { org: runner.owner }
+        : {
+            owner: runner.owner.split('/')[0],
+            repo: runner.owner.split('/')[1],
+          };
+    const method =
+      runner.type === 'Org' ? client.actions.listSelfHostedRunnersForOrg : client.actions.listSelfHostedRunnersForRepo;
+    const matches = (await client.paginate(method, { ...owner, name: runner.githubRunnerName, per_page: 100 })).filter(
+      (registered) => registered.name === runner.githubRunnerName,
+    );
+    if (matches.length > 0) return matches;
+    // Custom start scripts may register another name. A filtered miss alone
+    // cannot prove that this instance has no live (possibly busy) registration.
+    if (computeProvider.listPage) {
+      throw new UnverifiableRunnerError(`Runner '${runner.id}' was not found by expected name; retaining instance`);
+    }
+  }
+  if (!computeProvider.listPage) {
+    // The exact-name miss is now verified through the legacy suffix contract.
+    runner.githubRunnerName = undefined;
+    // Preserve the legacy provider contract. Cache only a complete successful
+    // listing; a failed/partial lookup must never establish absence.
+    const key = `${runner.type}:${runner.owner}`;
+    const cached = githubCache.runners.get(key);
+    if (cached) return cached;
+    const runners =
+      runner.type === 'Org'
+        ? await client.paginate(client.actions.listSelfHostedRunnersForOrg, { org: runner.owner, per_page: 100 })
+        : await client.paginate(client.actions.listSelfHostedRunnersForRepo, {
+            owner: runner.owner.split('/')[0],
+            repo: runner.owner.split('/')[1],
+            per_page: 100,
+          });
+    requireTime(remainingTime);
+    githubCache.runners.set(key, runners);
+    return runners;
+  }
+  // Without either identity we cannot establish absence with a bounded query.
+  // Do not let a legacy/incomplete record force an organization-wide inventory
+  // before other instances can be cleaned up.
+  throw new UnverifiableRunnerError(
+    `Runner '${runner.id}' has no GitHub ID or complete runner name; retaining instance`,
+  );
 }
 
 function runnerMinimumTimeExceeded(runner: RunnerInfo): boolean {
@@ -103,118 +236,330 @@ function runnerMinimumTimeExceeded(runner: RunnerInfo): boolean {
   return launchTimePlusMinimum < now;
 }
 
-async function removeRunner(ec2runner: RunnerInfo, ghRunnerIds: number[]): Promise<void> {
-  const githubAppClient = await getOrCreateOctokit(ec2runner);
+async function deleteGitHubRunner(
+  githubInstallationClient: Octokit,
+  runner: RunnerInfo,
+  ghRunnerId: number,
+): Promise<{ ghRunnerId: number; status: number; success: boolean }> {
   try {
+    let response;
+    if (runner.type === 'Org') {
+      response = await githubInstallationClient.actions.deleteSelfHostedRunnerFromOrg({
+        runner_id: ghRunnerId,
+        org: runner.owner,
+      });
+    } else {
+      const [owner, repo] = runner.owner.split('/');
+      response = await githubInstallationClient.actions.deleteSelfHostedRunnerFromRepo({
+        runner_id: ghRunnerId,
+        owner,
+        repo,
+      });
+    }
+    return { ghRunnerId, status: response.status, success: response.status === 204 };
+  } catch (error) {
+    logger.error(
+      `Failed to de-register GitHub runner ${ghRunnerId} for runner '${runner.id}'. ` +
+        `Error: ${error instanceof Error ? error.message : String(error)}`,
+      { error },
+    );
+    return { ghRunnerId, status: 0, success: false };
+  }
+}
+
+function idleConfirmationSeconds(): number {
+  const raw = process.env.SCALE_DOWN_IDLE_CONFIRMATION_SECONDS;
+  const parsed = raw === undefined || raw === '' ? 0 : Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+// GitHub's busy flag can be stale: it reads false for runners that are actively executing
+// a job, both shortly after job assignment (observed 25-60s lag) and deep into a running
+// job (observed 12+ minutes). See #5085. A single busy=false reading is therefore not
+// sufficient evidence that a runner is idle. When SCALE_DOWN_IDLE_CONFIRMATION_SECONDS > 0,
+// require busy=false readings spanning at least that window before terminating; any
+// busy=true reading in between resets the window (see clearIdleDetection).
+async function idleConfirmed(runner: RunnerInfo, computeProvider: ScaleDownComputeProvider): Promise<boolean> {
+  const confirmationSeconds = idleConfirmationSeconds();
+  if (confirmationSeconds === 0) {
+    return true;
+  }
+  const idleDetectedAt = runner.idleDetectedAt;
+  const idleForSeconds = idleDetectedAt ? (Date.now() - Date.parse(idleDetectedAt)) / 1000 : NaN;
+  if (Number.isNaN(idleForSeconds)) {
+    // No marker yet, or an unparsable one: (re)start the confirmation window.
+    await computeProvider.markIdle(runner.id, new Date().toISOString());
+    logger.info(
+      `Runner '${runner.id}' reads idle; deferring termination for at least ` +
+        `${confirmationSeconds}s to confirm the busy state is not stale.`,
+    );
+    return false;
+  }
+  if (idleForSeconds < confirmationSeconds) {
+    logger.info(
+      `Runner '${runner.id}' reads idle since '${idleDetectedAt}' ` +
+        `(${Math.round(idleForSeconds)}s < ${confirmationSeconds}s); deferring termination.`,
+    );
+    return false;
+  }
+  logger.info(
+    `Runner '${runner.id}' confirmed idle since '${idleDetectedAt}' ` +
+      `(${Math.round(idleForSeconds)}s >= ${confirmationSeconds}s).`,
+  );
+  return true;
+}
+
+async function clearIdleDetection(runner: RunnerInfo, computeProvider: ScaleDownComputeProvider): Promise<void> {
+  if (idleConfirmationSeconds() === 0) {
+    return;
+  }
+  if (runner.idleDetectedAt) {
+    await computeProvider.unmarkIdle(runner.id);
+    logger.info(`Runner '${runner.id}' is busy again; idle-detection window reset.`);
+  }
+}
+
+async function removeRunner(
+  runner: RunnerInfo,
+  ghRunnerIds: number[],
+  computeProvider: ScaleDownComputeProvider,
+  remainingTime = () => Infinity,
+): Promise<void> {
+  if (remainingTime() < 10000) return;
+  const githubInstallationClient = await getOrCreateOctokit(runner, remainingTime);
+  if (remainingTime() < 10000) return;
+  try {
+    if (runner.bypassRemoval) {
+      logger.info(
+        `Runner '${runner.id}' has bypass-removal tag set, skipping removal. Remove the tag to allow scale-down.`,
+      );
+      return;
+    }
+
     const states = await Promise.all(
       ghRunnerIds.map(async (ghRunnerId) => {
         // Get busy state instead of using the output of listGitHubRunners(...) to minimize to race condition.
-        return await getGitHubRunnerBusyState(githubAppClient, ec2runner, ghRunnerId);
+        return await getGitHubRunnerBusyState(githubInstallationClient, runner, ghRunnerId, remainingTime);
       }),
     );
 
+    if (remainingTime() < 10000) return;
     if (states.every((busy) => busy === false)) {
-      const statuses = await Promise.all(
-        ghRunnerIds.map(async (ghRunnerId) => {
-          return (
-            ec2runner.type === 'Org'
-              ? await githubAppClient.actions.deleteSelfHostedRunnerFromOrg({
-                  runner_id: ghRunnerId,
-                  org: ec2runner.owner,
-                })
-              : await githubAppClient.actions.deleteSelfHostedRunnerFromRepo({
-                  runner_id: ghRunnerId,
-                  owner: ec2runner.owner.split('/')[0],
-                  repo: ec2runner.owner.split('/')[1],
-                })
-          ).status;
-        }),
+      if (!(await idleConfirmed(runner, computeProvider))) {
+        return;
+      }
+      if (remainingTime() < 10000) return;
+      if (computeProvider.listPage && !hasGitHubRunnerId(runner)) {
+        if (!computeProvider.setGitHubRunnerId || ghRunnerIds.length !== 1) {
+          throw new UnverifiableRunnerError(
+            `Runner '${runner.id}' cannot persist its verified GitHub identity; retaining instance`,
+          );
+        }
+        await computeProvider.setGitHubRunnerId(runner.id, String(ghRunnerIds[0]));
+        runner.githubRunnerId = String(ghRunnerIds[0]);
+      }
+      if (remainingTime() < 10000) return;
+      const results = await Promise.all(
+        ghRunnerIds.map((ghRunnerId) => deleteGitHubRunner(githubInstallationClient, runner, ghRunnerId)),
       );
 
-      if (statuses.every((status) => status == 204)) {
-        await terminateRunner(ec2runner.instanceId);
-        logger.debug(`AWS runner instance '${ec2runner.instanceId}' is terminated and GitHub runner is de-registered.`);
+      const allSucceeded = results.every((r) => r.success);
+      const failedRunners = results.filter((r) => !r.success);
+
+      if (remainingTime() < 10000) return;
+      if (allSucceeded) {
+        await computeProvider.terminate(runner.id);
+        logger.info(
+          `${computeProvider.type.toUpperCase()} runner '${runner.id}' is terminated and GitHub runner is de-registered.`,
+        );
       } else {
-        logger.error(`Failed to de-register GitHub runner: ${statuses}`);
+        // Only terminate the provider runner if it was successfully de-registered from GitHub.
+        logger.error(
+          `Failed to de-register ${failedRunners.length} GitHub runner(s) for runner '${runner.id}'. ` +
+            `Runner will NOT be terminated to allow retry on next scale-down cycle. ` +
+            `Failed runner IDs: ${failedRunners.map((r) => r.ghRunnerId).join(', ')}`,
+        );
       }
     } else {
-      logger.info(`Runner '${ec2runner.instanceId}' cannot be de-registered, because it is still busy.`);
+      await clearIdleDetection(runner, computeProvider);
+      logger.info(`Runner '${runner.id}' cannot be de-registered, because it is still busy.`);
     }
   } catch (e) {
-    logger.error(`Runner '${ec2runner.instanceId}' cannot be de-registered. Error: ${e}`, {
-      error: e as Error,
-    });
+    logger.error(
+      `Runner '${runner.id}' cannot be de-registered. Error: ${e instanceof Error ? e.message : String(e)}`,
+      { error: e },
+    );
   }
 }
 
 async function evaluateAndRemoveRunners(
-  ec2Runners: RunnerInfo[],
-  scaleDownConfigs: ScalingDownConfig[],
+  runners: RunnerInfo[],
+  scaleDownConfigs: ScalingDownConfigList,
+  computeProvider: ScaleDownComputeProvider,
+  sweep = {
+    idleRemaining: getIdleRunnerCount(scaleDownConfigs),
+    evictionStrategy: getEvictionStrategy(scaleDownConfigs),
+  },
+  remainingTime = () => Infinity,
 ): Promise<void> {
-  let idleCounter = getIdleRunnerCount(scaleDownConfigs);
-  const evictionStrategy = getEvictionStrategy(scaleDownConfigs);
-  const ownerTags = new Set(ec2Runners.map((runner) => runner.owner));
+  let idleCounter = sweep.idleRemaining;
+  const evictionStrategy = sweep.evictionStrategy;
+  const ownerTags = new Set(runners.map((runner) => runner.owner));
 
   for (const ownerTag of ownerTags) {
-    const ec2RunnersFiltered = ec2Runners
+    const ownerRunners = runners
       .filter((runner) => runner.owner === ownerTag)
       .sort(evictionStrategy === 'oldest_first' ? oldestFirstStrategy : newestFirstStrategy);
-    logger.debug(`Found: '${ec2RunnersFiltered.length}' active GitHub runners with owner tag: '${ownerTag}'`);
-    logger.debug(`Active GitHub runners with owner tag: '${ownerTag}': ${JSON.stringify(ec2RunnersFiltered)}`);
-    for (const ec2Runner of ec2RunnersFiltered) {
-      const ghRunners = await listGitHubRunners(ec2Runner);
-      const ghRunnersFiltered = ghRunners.filter((runner: { name: string }) =>
-        runner.name.endsWith(ec2Runner.instanceId),
-      );
-      logger.debug(
-        `Found: '${ghRunnersFiltered.length}' GitHub runners for AWS runner instance: '${ec2Runner.instanceId}'`,
-      );
-      logger.debug(
-        `GitHub runners for AWS runner instance: '${ec2Runner.instanceId}': ${JSON.stringify(ghRunnersFiltered)}`,
-      );
-      if (ghRunnersFiltered.length) {
-        if (runnerMinimumTimeExceeded(ec2Runner)) {
-          if (idleCounter > 0) {
-            idleCounter--;
-            logger.info(`Runner '${ec2Runner.instanceId}' will be kept idle.`);
-          } else {
-            logger.info(`Terminating all non busy runners.`);
-            await removeRunner(
-              ec2Runner,
-              ghRunnersFiltered.map((runner: { id: number }) => runner.id),
-            );
-          }
+    logger.debug(`Found: '${ownerRunners.length}' active GitHub runners with owner tag: '${ownerTag}'`);
+    logger.debug(`Active GitHub runners with owner tag: '${ownerTag}': ${JSON.stringify(ownerRunners)}`);
+    for (const runner of ownerRunners) {
+      if (remainingTime() < 10000) return;
+      try {
+        if (runner.bypassRemoval) {
+          logger.debug(`Runner '${runner.id}' has bypass-removal tag set, skipping evaluation.`);
+          continue;
         }
-      } else if (bootTimeExceeded(ec2Runner)) {
-        await markOrphan(ec2Runner.instanceId);
-      } else {
-        logger.debug(`Runner ${ec2Runner.instanceId} has not yet booted.`);
+        // A newly launched runner may not have received its registration yet.
+        // Defer identity verification until the provider's boot grace expires.
+        if (!hasGitHubRunnerId(runner) && !computeProvider.bootTimeExceeded(runner)) {
+          logger.debug(`Runner ${runner.id} has not yet booted.`);
+          continue;
+        }
+        const ghRunners = await listGitHubRunners(runner, computeProvider, remainingTime);
+        if (remainingTime() < 10000) return;
+        const ghRunnersFiltered = ghRunners.filter((ghRunner) => matchesRunner(runner, ghRunner));
+        logger.debug(`Found: '${ghRunnersFiltered.length}' GitHub runners for runner: '${runner.id}'`);
+        logger.debug(`GitHub runners for runner: '${runner.id}': ${JSON.stringify(ghRunnersFiltered)}`);
+        if (ghRunnersFiltered.length) {
+          if (runnerMinimumTimeExceeded(runner)) {
+            if (idleCounter > 0) {
+              idleCounter--;
+              sweep.idleRemaining = idleCounter;
+              // A runner kept idle is not evaluated for removal, so its idle marker cannot be
+              // refreshed by busy readings. Clear it so a later evaluation starts a fresh window.
+              await clearIdleDetection(runner, computeProvider);
+              logger.info(`Runner '${runner.id}' will be kept idle.`);
+            } else {
+              logger.info(`Terminating all non busy runners.`);
+              await removeRunner(
+                runner,
+                ghRunnersFiltered.map((runner: { id: number }) => runner.id),
+                computeProvider,
+                remainingTime,
+              );
+            }
+          }
+        } else if (computeProvider.bootTimeExceeded(runner)) {
+          await markOrphan(runner.id, computeProvider);
+        } else {
+          logger.debug(`Runner ${runner.id} has not yet booted.`);
+        }
+      } catch (error) {
+        if (error instanceof UnverifiableRunnerError) {
+          logger.error(error.message, { code: 'UNVERIFIABLE_RUNNER', runnerId: runner.id, owner: runner.owner });
+        } else logger.warn(`Failed to evaluate runner '${runner.id}'; continuing cleanup.`, { error });
       }
     }
   }
 }
 
-async function markOrphan(instanceId: string): Promise<void> {
+async function markOrphan(id: string, computeProvider: ScaleDownComputeProvider): Promise<void> {
   try {
-    await tag(instanceId, [{ Key: 'ghr:orphan', Value: 'true' }]);
-    logger.info(`Runner '${instanceId}' marked as orphan.`);
+    await computeProvider.markOrphan(id);
+    logger.info(`Runner '${id}' tagged as orphan.`);
   } catch (e) {
-    logger.error(`Failed to mark runner '${instanceId}' as orphan.`, { error: e });
+    logger.error(`Failed to tag runner '${id}' as orphan.`, { error: e });
   }
 }
 
-async function terminateOrphan(environment: string): Promise<void> {
+async function unMarkOrphan(id: string, computeProvider: ScaleDownComputeProvider): Promise<void> {
   try {
-    const orphanRunners = await listEC2Runners({ environment, orphan: true });
-
-    for (const runner of orphanRunners) {
-      logger.info(`Terminating orphan runner '${runner.instanceId}'`);
-      await terminateRunner(runner.instanceId).catch((e) => {
-        logger.error(`Failed to terminate orphan runner '${runner.instanceId}'`, { error: e });
-      });
-    }
+    await computeProvider.unmarkOrphan(id);
+    logger.info(`Runner '${id}' untagged as orphan.`);
   } catch (e) {
-    logger.warn(`Failure during orphan runner termination.`, { error: e });
+    logger.error(`Failed to un-tag runner '${id}' as orphan.`, { error: e });
+  }
+}
+
+async function lastChanceCheckOrphanRunner(runner: RunnerInfo, remainingTime: () => number): Promise<boolean> {
+  const client = await getOrCreateOctokit(runner, remainingTime);
+  requireTime(remainingTime);
+  const runnerId = parseInt(runner.githubRunnerId || '0');
+  const state = await getGitHubSelfHostedRunnerState(client, runner, runnerId, remainingTime);
+  let isOrphan = false;
+
+  if (state === null) {
+    logger.debug(`Runner '${runner.id}' not found on GitHub, treating as orphaned.`);
+    isOrphan = true;
+  } else {
+    logger.debug(`Runner '${runner.id}' is '${state.status}' and is currently '${state.busy ? 'busy' : 'idle'}'.`);
+    const isOfflineAndBusy = state.status === 'offline' && state.busy;
+    if (isOfflineAndBusy) {
+      isOrphan = true;
+    }
+  }
+  logger.info(`Runner '${runner.id}' is judged to ${isOrphan ? 'be' : 'not be'} orphaned.`);
+  return isOrphan;
+}
+
+async function terminateOrphan(
+  environment: string,
+  computeProvider: ScaleDownComputeProvider,
+  page?: RunnerInfo[],
+  remainingTime = () => Infinity,
+): Promise<void> {
+  let orphanRunners: RunnerInfo[];
+  try {
+    orphanRunners = page ?? (await computeProvider.list(environment, true));
+  } catch (error) {
+    logger.warn('Failed to list orphan runners.', { error });
+    return;
+  }
+
+  for (const runner of orphanRunners) {
+    if (remainingTime() < 10000) return;
+    if (runner.bypassRemoval) {
+      logger.info(`Orphan runner '${runner.id}' has bypass-removal tag set, skipping termination.`);
+      continue;
+    }
+    if (!runner.owner || !runner.type) {
+      logger.error(`Cannot verify orphan runner '${runner.id}' without its owner and type, skipping termination.`, {
+        code: 'UNVERIFIABLE_RUNNER',
+        runnerId: runner.id,
+      });
+      continue;
+    }
+    try {
+      // A runner can register after it was marked orphan, even if writing its
+      // registration ID back to the compute provider failed. Check GitHub again.
+      let isOrphan = true;
+      if (hasGitHubRunnerId(runner)) {
+        isOrphan = await lastChanceCheckOrphanRunner(runner, remainingTime);
+      } else {
+        const matches = (await listGitHubRunners(runner, computeProvider, remainingTime)).filter((registered) =>
+          matchesRunner(runner, registered),
+        );
+        for (const match of matches) {
+          if (!(await lastChanceCheckOrphanRunner({ ...runner, githubRunnerId: String(match.id) }, remainingTime))) {
+            isOrphan = false;
+            break;
+          }
+        }
+      }
+      if (remainingTime() < 10000) return;
+      if (isOrphan) {
+        logger.info(`Terminating orphan runner '${runner.id}'.`);
+        await computeProvider.terminate(runner.id);
+      } else {
+        await unMarkOrphan(runner.id, computeProvider);
+      }
+    } catch (error) {
+      // Leave this runner for a later invocation without blocking other owners
+      // or runners when one GitHub request or provider termination fails.
+      if (error instanceof UnverifiableRunnerError) {
+        logger.error(error.message, { code: 'UNVERIFIABLE_RUNNER', runnerId: runner.id, owner: runner.owner });
+      } else logger.warn(`Failed to process orphan runner '${runner.id}'.`, { error });
+    }
   }
 }
 
@@ -230,38 +575,116 @@ export function newestFirstStrategy(a: RunnerInfo, b: RunnerInfo): number {
   return oldestFirstStrategy(a, b) * -1;
 }
 
-async function listRunners(environment: string) {
-  return await listEC2Runners({
-    environment,
-  });
+async function listRunners(environment: string, computeProvider: ScaleDownComputeProvider) {
+  return await computeProvider.list(environment);
 }
 
-function filterRunners(ec2runners: RunnerList[]): RunnerInfo[] {
-  return ec2runners.filter((ec2Runner) => ec2Runner.type && !ec2Runner.orphan) as RunnerInfo[];
+function filterRunners(runners: RunnerInfo[]): RunnerInfo[] {
+  // Managed runners are launched with owner and type tags together. Exclude incomplete records because both
+  // values are required to select the GitHub owner and runner API used during scale-down.
+  return runners.filter((runner) => runner.owner && runner.type && !runner.orphan);
 }
 
-export async function scaleDown(): Promise<void> {
+export async function scaleDown(remainingTime = () => Infinity): Promise<void> {
   githubCache.reset();
+  const readRemainingTime = remainingTime;
+  let stoppedForDeadline = false;
+  remainingTime = () => {
+    const remaining = readRemainingTime();
+    if (remaining < 10000 && !stoppedForDeadline) {
+      stoppedForDeadline = true;
+      logger.info('Stopping scale-down before the Lambda deadline; remaining work will be rediscovered next run.', {
+        remainingTimeMs: remaining,
+      });
+    }
+    return remaining;
+  };
   const environment = process.env.ENVIRONMENT;
-  const scaleDownConfigs = JSON.parse(process.env.SCALE_DOWN_CONFIG) as [ScalingDownConfig];
+  const scaleDownConfigs = JSON.parse(process.env.SCALE_DOWN_CONFIG) as ScalingDownConfigList;
+  const computeProviderType = resolveComputeProviderType(process.env.COMPUTE_PROVIDER_TYPE);
+  const computeProvider = {
+    ...controlPlaneProviderRegistry.capability(computeProviderType, 'scaleDown')(),
+    type: computeProviderType,
+  };
 
+  if (computeProvider.listPage) {
+    const sweep = {
+      idleRemaining: getIdleRunnerCount(scaleDownConfigs),
+      evictionStrategy: getEvictionStrategy(scaleDownConfigs),
+    };
+    let pages = 0;
+    let scannedRunners = 0;
+    let terminatedRunners = 0;
+    let completed = false;
+    const terminate = computeProvider.terminate;
+    computeProvider.terminate = async (id) => {
+      await terminate(id);
+      terminatedRunners++;
+    };
+    let nextToken: string | undefined;
+    try {
+      do {
+        if (remainingTime() < 10000) return;
+        const page = await computeProvider.listPage(environment, nextToken);
+        pages++;
+        scannedRunners += page.runners.length;
+        logger.info(
+          `Found: '${page.runners.length}' ${computeProvider.type.toUpperCase()} runners in inventory page.`,
+          { page: pages, activeRunners: filterRunners(page.runners).length },
+        );
+        await terminateOrphan(
+          environment,
+          computeProvider,
+          page.runners.filter((runner) => runner.orphan),
+          remainingTime,
+        );
+        await evaluateAndRemoveRunners(
+          filterRunners(page.runners),
+          scaleDownConfigs,
+          computeProvider,
+          sweep,
+          remainingTime,
+        );
+        nextToken = page.nextToken;
+      } while (nextToken);
+      completed = !stoppedForDeadline;
+    } finally {
+      logger.info('Scale-down inventory scan finished.', {
+        provider: computeProvider.type,
+        pages,
+        scannedRunners,
+        terminatedRunners,
+        completed,
+        stoppedForDeadline,
+      });
+    }
+    return;
+  }
+
+  if (remainingTime() < 10000) return;
   // first runners marked to be orphan.
-  await terminateOrphan(environment);
+  await terminateOrphan(environment, computeProvider, undefined, remainingTime);
 
   // next scale down idle runners with respect to config and mark potential orphans
-  const ec2Runners = await listRunners(environment);
-  const activeEc2RunnersCount = ec2Runners.length;
-  logger.info(`Found: '${activeEc2RunnersCount}' active GitHub EC2 runner instances before clean-up.`);
-  logger.debug(`Active GitHub EC2 runner instances: ${JSON.stringify(ec2Runners)}`);
+  if (remainingTime() < 10000) return;
+  const providerRunners = await listRunners(environment, computeProvider);
+  const activeProviderRunnersCount = providerRunners.length;
+  logger.info(
+    `Found: '${activeProviderRunnersCount}' active ${computeProvider.type.toUpperCase()} runners before clean-up.`,
+  );
+  logger.debug(`Active ${computeProvider.type.toUpperCase()} runners: ${JSON.stringify(providerRunners)}`);
 
-  if (activeEc2RunnersCount === 0) {
+  if (activeProviderRunnersCount === 0) {
     logger.debug(`No active runners found for environment: '${environment}'`);
     return;
   }
 
-  const runners = filterRunners(ec2Runners);
-  await evaluateAndRemoveRunners(runners, scaleDownConfigs);
+  const runners = filterRunners(providerRunners);
+  await evaluateAndRemoveRunners(runners, scaleDownConfigs, computeProvider, undefined, remainingTime);
 
-  const activeEc2RunnersCountAfter = (await listRunners(environment)).length;
-  logger.info(`Found: '${activeEc2RunnersCountAfter}' active GitHub EC2 runners instances after clean-up.`);
+  if (remainingTime() < 10000) return;
+  const activeProviderRunnersCountAfter = (await listRunners(environment, computeProvider)).length;
+  logger.info(
+    `Found: '${activeProviderRunnersCountAfter}' active ${computeProvider.type.toUpperCase()} runners after clean-up.`,
+  );
 }

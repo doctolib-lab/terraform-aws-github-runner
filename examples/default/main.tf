@@ -42,7 +42,7 @@ module "runners" {
   #   iops                  = null
   # }]
 
-  # When not explicitly set lambda zip files are grapped from the module requiring lambda build.
+  # When not explicitly set lambda zip files are grabbed from the module requiring lambda build.
   # Alternatively you can set the path to the lambda zip files here.
   #
   # For example grab zip files via lambda_download
@@ -51,7 +51,9 @@ module "runners" {
   # runners_lambda_zip                = "../lambdas-download/runners.zip"
 
   enable_organization_runners = true
-  runner_extra_labels         = ["default", "example"]
+  # Note: labels starting with `ghr-` are ignored during webhook label matching
+  # when `enable_dynamic_labels` is enabled.
+  runner_extra_labels = ["default", "example"]
 
   # enable access to the runners via SSM
   enable_ssm_on_runners = true
@@ -68,7 +70,7 @@ module "runners" {
   # enable S3 versioning for runners S3 bucket
   # runner_binaries_s3_versioning = "Enabled"
 
-  # Uncommet idle config to have idle runners from 9 to 5 in time zone Amsterdam
+  # Uncomment idle config to have idle runners from 9 to 5 in time zone Amsterdam
   # idle_config = [{
   #   cron      = "* * 9-17 * * *"
   #   timeZone  = "Europe/Amsterdam"
@@ -141,6 +143,7 @@ module "runners" {
 
   # enable CMK instead of aws managed key for encryptions
   # kms_key_arn = aws_kms_key.github.arn
+
 }
 
 module "webhook_github_app" {

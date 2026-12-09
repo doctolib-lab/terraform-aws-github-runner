@@ -16,6 +16,20 @@
         },
         {
             "Effect": "Allow",
+            "Action": [
+                "ec2:TerminateInstances"
+            ],
+            "Resource": [
+                "*"
+            ],
+            "Condition": {
+                "StringEquals": {
+                    "ec2:ResourceTag/ghr:Application": "github-action-runner"
+                }
+            }
+        },
+        {
+            "Effect": "Allow",
             "Action": "iam:PassRole",
             "Resource": "${arn_runner_instance_role}"
         },
@@ -42,12 +56,19 @@
         {
             "Effect": "Allow",
             "Action": [
-                "ssm:GetParameter"
+              "ssm:GetParameters"
             ],
             "Resource": [
-                "${github_app_key_base64_arn}",
-                "${github_app_id_arn}"
+                "${ssm_ami_id_parameter_arn}"
             ]
+        },
+        {
+            "Effect": "Allow",
+            "Action": [
+                "ssm:GetParameter",
+                "ssm:GetParameters"
+            ],
+            "Resource": ${github_app_parameter_arns}
 %{ if kms_key_arn != "" ~}
         },
         {
