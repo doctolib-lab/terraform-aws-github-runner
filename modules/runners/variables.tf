@@ -192,10 +192,23 @@ variable "enable_organization_runners" {
 }
 
 variable "github_app_parameters" {
-  description = "Parameter Store for GitHub App Parameters."
+  description = <<-EOF
+    Parameter Store for GitHub App Parameters.
+
+    Supports multiple GitHub Apps for round-robin API rate limit distribution.
+    Each list element corresponds to one GitHub App and is a map containing
+    `name` and `arn` keys referencing SSM parameters. The first element is the
+    primary app (the one whose webhook secret is used for incoming webhook
+    validation). All apps must be installed on the same repositories/organizations.
+
+    The control-plane lambdas (scale-up, scale-down, pool, job-retry) randomly
+    select an app from the list for each GitHub API call, distributing rate
+    limit consumption across all configured apps.
+  EOF
   type = object({
-    key_base64 = map(string)
-    id         = map(string)
+    key_base64      = list(map(string))
+    id              = list(map(string))
+    installation_id = list(object({ name = string, arn = string }))
   })
 }
 
@@ -238,6 +251,12 @@ variable "runner_group_name" {
   description = "Name of the runner group."
   type        = string
   default     = "Default"
+}
+
+variable "runner_group_id" {
+  description = "Id of the runner group `runner_group_name`. When set, the scale-down and pool lambdas only list the runners of that group instead of all the runners of the organization. The id is used as given and is not checked against `runner_group_name`: a wrong id makes the lambdas list the runners of another group. If GitHub cannot show the group (HTTP 404 or 403) all the runners of the organization are listed."
+  type        = number
+  default     = null
 }
 
 variable "lambda_zip" {
@@ -335,6 +354,17 @@ variable "logging_kms_key_id" {
   default     = null
 }
 
+variable "log_class" {
+  description = "The log class of the CloudWatch log groups for the lambda functions. Valid values are `STANDARD` or `INFREQUENT_ACCESS`."
+  type        = string
+  default     = "STANDARD"
+
+  validation {
+    condition     = contains(["STANDARD", "INFREQUENT_ACCESS"], var.log_class)
+    error_message = "`log_class` must be either `STANDARD` or `INFREQUENT_ACCESS`."
+  }
+}
+
 variable "enable_ssm_on_runners" {
   description = "Enable to allow access to the runner instances for debugging purposes via SSM. Note that this adds additional permissions to the runner instances."
   type        = bool
@@ -395,12 +425,13 @@ variable "cloudwatch_config" {
 }
 
 variable "runner_log_files" {
-  description = "(optional) List of logfiles to send to CloudWatch, will only be used if `enable_cloudwatch_agent` is set to true. Object description: `log_group_name`: Name of the log group, `prefix_log_group`: If true, the log group name will be prefixed with `/github-self-hosted-runners/<var.prefix>`, `file_path`: path to the log file, `log_stream_name`: name of the log stream."
+  description = "(optional) List of logfiles to send to CloudWatch, will only be used if `enable_cloudwatch_agent` is set to true. Object description: `log_group_name`: Name of the log group, `prefix_log_group`: If true, the log group name will be prefixed with `/github-self-hosted-runners/<var.prefix>`, `file_path`: path to the log file, `log_stream_name`: name of the log stream, `log_class`: The log class of the log group. Valid values are `STANDARD` or `INFREQUENT_ACCESS`. Defaults to `STANDARD`."
   type = list(object({
     log_group_name   = string
     prefix_log_group = bool
     file_path        = string
     log_stream_name  = string
+    log_class        = optional(string, "STANDARD")
   }))
   default = null
 }
@@ -635,10 +666,11 @@ variable "credit_specification" {
 }
 
 variable "cpu_options" {
-  description = "The CPU options for the instance. See https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/launch_template#cpu-options for details. Note that not all instance types support CPU options, see https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-optimize-cpu.html#instance-cpu-options"
+  description = "The CPU options for the instance. See https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/launch_template#cpu-options for details. Note that not all instance types support CPU options, see https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/instance-optimize-cpu.html#instance-cpu-options. Set `nested_virtualization = true` to enable nested KVM/Hyper-V on supported instance families (C8i/M8i/R8i, see https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/amazon-ec2-nested-virtualization.html)."
   type = object({
-    core_count       = number
-    threads_per_core = number
+    core_count            = number
+    threads_per_core      = number
+    nested_virtualization = optional(bool)
   })
   default = null
 }
@@ -799,4 +831,15 @@ variable "parameter_store_tags" {
   description = "Map of tags that will be added to all the SSM Parameter Store parameters created by the Lambda function."
   type        = map(string)
   default     = {}
+}
+
+variable "ssm_token_expiration_minutes" {
+  description = "When set, the runner registration tokens (or JIT configs) written to SSM Parameter Store use the Advanced tier with an Expiration policy and are deleted by SSM after this many minutes, so runners do not have to delete them. Null keeps Standard parameters that are cleaned by the SSM housekeeper."
+  type        = number
+  default     = null
+
+  validation {
+    condition     = var.ssm_token_expiration_minutes == null ? true : var.ssm_token_expiration_minutes >= 1 && floor(var.ssm_token_expiration_minutes) == var.ssm_token_expiration_minutes
+    error_message = "ssm_token_expiration_minutes must be null or a whole number of minutes, at least 1."
+  }
 }

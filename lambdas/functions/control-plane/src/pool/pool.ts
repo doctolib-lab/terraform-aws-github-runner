@@ -4,9 +4,15 @@ import yn from 'yn';
 
 import { bootTimeExceeded, listEC2Runners } from '../aws/runners';
 import { RunnerList } from '../aws/runners.d';
-import { createGithubAppAuth, createGithubInstallationAuth, createOctokitClient } from '../github/auth';
+import {
+  createGithubAppAuth,
+  createGithubInstallationAuth,
+  createOctokitClient,
+  getStoredInstallationId,
+} from '../github/auth';
+import { listOrgRunners } from '../github/runner-group';
 import { createRunners, getGitHubEnterpriseApiUrl } from '../scale-runners/scale-up';
-import { validateSsmParameterStoreTags } from '../scale-runners/scale-up';
+import { parseSsmTokenExpirationMinutes, validateSsmParameterStoreTags } from '../scale-runners/scale-up';
 
 const logger = createChildLogger('pool');
 
@@ -46,12 +52,21 @@ export async function adjust(event: PoolEvent): Promise<void> {
     process.env.SSM_PARAMETER_STORE_TAGS && process.env.SSM_PARAMETER_STORE_TAGS.trim() !== ''
       ? validateSsmParameterStoreTags(process.env.SSM_PARAMETER_STORE_TAGS)
       : [];
+  const ssmTokenExpirationMinutes = parseSsmTokenExpirationMinutes(process.env.SSM_TOKEN_EXPIRATION_MINUTES);
   const scaleErrors = JSON.parse(process.env.SCALE_ERRORS) as [string];
 
   const { ghesApiUrl, ghesBaseUrl } = getGitHubEnterpriseApiUrl();
 
-  const installationId = await getInstallationId(ghesApiUrl, runnerOwner);
-  const ghAuth = await createGithubInstallationAuth(installationId, ghesApiUrl);
+  const ghAppAuth = await createGithubAppAuth(undefined, ghesApiUrl);
+  const appIdx = ghAppAuth.appIndex;
+
+  // Use pre-stored installation ID when available (avoids an API call)
+  let installationId = await getStoredInstallationId(appIdx);
+  if (installationId === undefined) {
+    const githubAppClient = await createOctokitClient(ghAppAuth.token, ghesApiUrl);
+    installationId = (await githubAppClient.apps.getOrgInstallation({ org: runnerOwner })).data.id;
+  }
+  const ghAuth = await createGithubInstallationAuth(installationId, ghesApiUrl, appIdx);
   const githubInstallationClient = await createOctokitClient(ghAuth.token, ghesApiUrl);
 
   // Get statuses of runners registered in GitHub
@@ -88,6 +103,7 @@ export async function adjust(event: PoolEvent): Promise<void> {
         ssmTokenPath,
         ssmConfigPath,
         ssmParameterStoreTags,
+        ssmTokenExpirationMinutes,
       },
       {
         ec2instanceCriteria: {
@@ -110,17 +126,6 @@ export async function adjust(event: PoolEvent): Promise<void> {
   } else {
     logger.info(`Pool will not be topped up. Found ${numberOfRunnersInPool} managed idle runners.`);
   }
-}
-
-async function getInstallationId(ghesApiUrl: string, org: string): Promise<number> {
-  const ghAuth = await createGithubAppAuth(undefined, ghesApiUrl);
-  const githubClient = await createOctokitClient(ghAuth.token, ghesApiUrl);
-
-  return (
-    await githubClient.apps.getOrgInstallation({
-      org,
-    })
-  ).data.id;
 }
 
 function calculatePooSize(ec2runners: RunnerList[], runnerStatus: Map<string, RunnerStatus>): number {
@@ -152,10 +157,7 @@ async function getGitHubRegisteredRunnnerStatusses(
   runnerOwner: string,
   runnerNamePrefix: string,
 ): Promise<Map<string, RunnerStatus>> {
-  const runners = await ghClient.paginate(ghClient.actions.listSelfHostedRunnersForOrg, {
-    org: runnerOwner,
-    per_page: 100,
-  });
+  const runners = await listOrgRunners(ghClient, runnerOwner);
   const runnerStatus = new Map<string, RunnerStatus>();
   for (const runner of runners) {
     runner.name = runnerNamePrefix ? runner.name.replace(runnerNamePrefix, '') : runner.name;

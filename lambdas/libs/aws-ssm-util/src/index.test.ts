@@ -1,6 +1,7 @@
 import {
   GetParameterCommand,
   GetParameterCommandOutput,
+  GetParametersCommand,
   PutParameterCommand,
   PutParameterCommandOutput,
   SSMClient,
@@ -9,7 +10,7 @@ import 'aws-sdk-client-mock-jest/vitest';
 import { mockClient } from 'aws-sdk-client-mock';
 import nock from 'nock';
 
-import { getParameter, putParameter, SSM_ADVANCED_TIER_THRESHOLD } from '.';
+import { getParameter, getParameters, putParameter, SSM_ADVANCED_TIER_THRESHOLD } from '.';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 const mockSSMClient = mockClient(SSMClient);
@@ -102,6 +103,34 @@ describe('Test getParameter and putParameter', () => {
     });
   });
 
+  it('Puts a parameter with an expiration policy as Advanced tier', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-10-29T10:00:00.000Z'));
+    mockSSMClient.on(PutParameterCommand).resolves({ $metadata: { httpStatusCode: 200 } });
+
+    await putParameter('testParam', 'test', true, { expiresInMinutes: 15 });
+    vi.useRealTimers();
+
+    expect(mockSSMClient).toHaveReceivedCommandWith(PutParameterCommand, {
+      Name: 'testParam',
+      Type: 'SecureString',
+      Tier: 'Advanced',
+      Policies: JSON.stringify([
+        { Type: 'Expiration', Version: '1.0', Attributes: { Timestamp: '2026-10-29T10:15:00.000Z' } },
+      ]),
+    });
+  });
+
+  it('Puts a parameter without expiration policy as Standard tier', async () => {
+    mockSSMClient.on(PutParameterCommand).resolves({ $metadata: { httpStatusCode: 200 } });
+
+    await putParameter('testParam', 'test', true, { expiresInMinutes: 0 });
+
+    expect(mockSSMClient).toHaveReceivedCommandWith(PutParameterCommand, { Name: 'testParam', Tier: 'Standard' });
+    const calls = mockSSMClient.commandCalls(PutParameterCommand);
+    expect(calls[calls.length - 1].args[0].input.Policies).toBeUndefined();
+  });
+
   it('Puts parameters as SecureString', async () => {
     // Arrange
     const parameterValue = 'test';
@@ -164,5 +193,92 @@ describe('Test getParameter and putParameter', () => {
       Type: 'String',
       Tier: expectedTier,
     });
+  });
+});
+
+describe('Test getParameters (batch)', () => {
+  beforeEach(() => {
+    mockSSMClient.reset();
+  });
+
+  it('returns multiple parameters in a single call', async () => {
+    mockSSMClient.on(GetParametersCommand).resolves({
+      Parameters: [
+        { Name: '/app/param1', Value: 'value1' },
+        { Name: '/app/param2', Value: 'value2' },
+      ],
+    });
+
+    const result = await getParameters(['/app/param1', '/app/param2']);
+
+    expect(result).toEqual(
+      new Map([
+        ['/app/param1', 'value1'],
+        ['/app/param2', 'value2'],
+      ]),
+    );
+    expect(mockSSMClient).toHaveReceivedCommandWith(GetParametersCommand, {
+      Names: ['/app/param1', '/app/param2'],
+      WithDecryption: true,
+    });
+  });
+
+  it('returns empty map for empty input', async () => {
+    const result = await getParameters([]);
+
+    expect(result).toEqual(new Map());
+    expect(mockSSMClient).not.toHaveReceivedCommand(GetParametersCommand);
+  });
+
+  it('chunks requests when more than 10 parameters', async () => {
+    const names = Array.from({ length: 12 }, (_, i) => `/app/param${i}`);
+
+    mockSSMClient
+      .on(GetParametersCommand, { Names: names.slice(0, 10), WithDecryption: true })
+      .resolves({
+        Parameters: names.slice(0, 10).map((name) => ({ Name: name, Value: `val-${name}` })),
+      })
+      .on(GetParametersCommand, { Names: names.slice(10), WithDecryption: true })
+      .resolves({
+        Parameters: names.slice(10).map((name) => ({ Name: name, Value: `val-${name}` })),
+      });
+
+    const result = await getParameters(names);
+
+    expect(result.size).toBe(12);
+    expect(mockSSMClient).toHaveReceivedCommandTimes(GetParametersCommand, 2);
+    for (const name of names) {
+      expect(result.get(name)).toBe(`val-${name}`);
+    }
+  });
+
+  it('omits parameters with missing Name or Value', async () => {
+    mockSSMClient.on(GetParametersCommand).resolves({
+      Parameters: [
+        { Name: '/app/good', Value: 'value' },
+        { Name: '/app/no-value', Value: undefined },
+        { Name: undefined, Value: 'orphan' },
+      ],
+    });
+
+    const result = await getParameters(['/app/good', '/app/no-value']);
+
+    expect(result).toEqual(new Map([['/app/good', 'value']]));
+  });
+
+  it('propagates errors from SSM API', async () => {
+    mockSSMClient.on(GetParametersCommand).rejects(new Error('AccessDenied'));
+
+    await expect(getParameters(['/app/param1'])).rejects.toThrow('AccessDenied');
+  });
+
+  it('handles response with empty Parameters array', async () => {
+    mockSSMClient.on(GetParametersCommand).resolves({
+      Parameters: [],
+    });
+
+    const result = await getParameters(['/app/missing']);
+
+    expect(result).toEqual(new Map());
   });
 });

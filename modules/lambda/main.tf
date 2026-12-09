@@ -3,7 +3,7 @@ locals {
 
   lambda_environment_variables = {
     ENVIRONMENT                              = var.lambda.prefix
-    LOG_LEVEL                                = var.lambda.log_level
+    LOG_LEVEL                                = lookup({ silly = "TRACE", fatal = "CRITICAL" }, var.lambda.log_level, upper(var.lambda.log_level))
     PREFIX                                   = var.lambda.prefix
     POWERTOOLS_LOGGER_LOG_EVENT              = var.lambda.log_level == "debug" ? "true" : "false"
     POWERTOOLS_SERVICE_NAME                  = var.lambda.name
@@ -56,6 +56,7 @@ resource "aws_cloudwatch_log_group" "main" {
   name              = "/aws/lambda/${aws_lambda_function.main.function_name}"
   retention_in_days = var.lambda.logging_retention_in_days
   kms_key_id        = var.lambda.logging_kms_key_id
+  log_group_class   = var.lambda.log_class
   tags              = var.lambda.tags
 }
 

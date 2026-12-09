@@ -5,6 +5,7 @@ variable "config" {
       log_level                      = string
       logging_retention_in_days      = number
       logging_kms_key_id             = string
+      log_class                      = string
       reserved_concurrent_executions = number
       s3_bucket                      = string
       s3_key                         = string
@@ -17,6 +18,7 @@ variable "config" {
       zip                            = string
       subnet_ids                     = list(string)
       parameter_store_tags           = string
+      ssm_token_expiration_minutes   = number
     })
     tags = map(string)
     ghes = object({
@@ -24,8 +26,9 @@ variable "config" {
       ssl_verify = string
     })
     github_app_parameters = object({
-      key_base64 = map(string)
-      id         = map(string)
+      key_base64      = list(map(string))
+      id              = list(map(string))
+      installation_id = list(object({ name = string, arn = string }))
     })
     subnet_ids = list(string)
     runner = object({
@@ -40,6 +43,7 @@ variable "config" {
         name = string
       })
       group_name  = string
+      group_id    = number
       name_prefix = string
       pool_owner  = string
       role = object({

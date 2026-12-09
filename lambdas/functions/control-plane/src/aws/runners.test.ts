@@ -19,7 +19,7 @@ import 'aws-sdk-client-mock-jest/vitest';
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import ScaleError from './../scale-runners/ScaleError';
-import { createRunner, listEC2Runners, tag, terminateRunner, untag } from './runners';
+import { createRunner, listEC2Runners, tag, terminateRunners, untag } from './runners';
 import type { RunnerInfo, RunnerInputParameters, RunnerType } from './runners.d';
 
 process.env.AWS_REGION = 'eu-east-1';
@@ -136,66 +136,89 @@ describe('list instances', () => {
     expect(mockEC2Client).toHaveReceivedCommand(DescribeInstancesCommand);
   });
 
-  it('filters instances on repo name', async () => {
-    mockEC2Client.on(DescribeInstancesCommand).resolves(mockRunningInstances);
-    await listEC2Runners({
-      runnerType: 'Repo',
-      runnerOwner: REPO_NAME,
-      environment: undefined,
+  describe('tag matching', () => {
+    const ec2Instance = (id: string, tags: Record<string, string>) => ({
+      InstanceId: id,
+      LaunchTime: new Date('2020-10-10T14:48:00.000+09:00'),
+      Tags: Object.entries({ 'ghr:Application': 'github-action-runner', ...tags }).map(([Key, Value]) => ({
+        Key,
+        Value,
+      })),
     });
-    expect(mockEC2Client).toHaveReceivedCommandWith(DescribeInstancesCommand, {
-      Filters: [
-        { Name: 'instance-state-name', Values: ['running', 'pending'] },
-        { Name: 'tag:ghr:Type', Values: ['Repo'] },
-        { Name: 'tag:ghr:Owner', Values: [REPO_NAME] },
-        { Name: 'tag:ghr:Application', Values: ['github-action-runner'] },
+    const fleet: DescribeInstancesResult = {
+      Reservations: [
+        {
+          Instances: [
+            ec2Instance('i-repo', { 'ghr:environment': ENVIRONMENT, 'ghr:Type': 'Repo', 'ghr:Owner': REPO_NAME }),
+            ec2Instance('i-org', { 'ghr:environment': ENVIRONMENT, 'ghr:Type': 'Org', 'ghr:Owner': ORG_NAME }),
+            ec2Instance('i-orphan', {
+              'ghr:environment': ENVIRONMENT,
+              'ghr:Type': 'Org',
+              'ghr:Owner': ORG_NAME,
+              'ghr:orphan': 'true',
+            }),
+            ec2Instance('i-other-env', { 'ghr:environment': 'other', 'ghr:Type': 'Org', 'ghr:Owner': ORG_NAME }),
+            { ...ec2Instance('i-other-app', { 'ghr:environment': ENVIRONMENT }), Tags: [{ Key: 'Name', Value: 'x' }] },
+            { InstanceId: 'i-untagged', Tags: undefined },
+          ],
+        },
       ],
-    });
-  });
+    };
+    const ids = (runners: { instanceId: string }[]) => runners.map((r) => r.instanceId).sort();
 
-  it('filters instances on org name', async () => {
-    mockEC2Client.on(DescribeInstancesCommand).resolves(mockRunningInstances);
-    await listEC2Runners({
-      runnerType: 'Org',
-      runnerOwner: ORG_NAME,
-      environment: undefined,
+    beforeEach(() => {
+      mockEC2Client.resetHistory();
+      mockEC2Client.on(DescribeInstancesCommand).resolves(fleet);
     });
-    expect(mockEC2Client).toHaveReceivedCommandWith(DescribeInstancesCommand, {
-      Filters: [
-        { Name: 'instance-state-name', Values: ['running', 'pending'] },
-        { Name: 'tag:ghr:Type', Values: ['Org'] },
-        { Name: 'tag:ghr:Owner', Values: [ORG_NAME] },
-        { Name: 'tag:ghr:Application', Values: ['github-action-runner'] },
-      ],
-    });
-  });
 
-  it('filters instances on environment', async () => {
-    mockEC2Client.on(DescribeInstancesCommand).resolves(mockRunningInstances);
-    await listEC2Runners({ environment: ENVIRONMENT });
-    expect(mockEC2Client).toHaveReceivedCommandWith(DescribeInstancesCommand, {
-      Filters: [
-        { Name: 'instance-state-name', Values: ['running', 'pending'] },
-        { Name: 'tag:ghr:environment', Values: [ENVIRONMENT] },
-        { Name: 'tag:ghr:Application', Values: ['github-action-runner'] },
-      ],
+    it('sends only the state filter to EC2, whatever the filters', async () => {
+      await listEC2Runners({
+        environment: ENVIRONMENT,
+        runnerType: 'Org',
+        runnerOwner: ORG_NAME,
+        orphan: true,
+      });
+      expect(mockEC2Client).toHaveReceivedCommandWith(DescribeInstancesCommand, {
+        Filters: [{ Name: 'instance-state-name', Values: ['running', 'pending'] }],
+      });
     });
-  });
 
-  it('filters instances on environment and orphan', async () => {
-    mockRunningInstances.Reservations![0].Instances![0].Tags!.push({
-      Key: 'ghr:orphan',
-      Value: 'true',
+    it('matches tags on every page', async () => {
+      const [org, repo] = [fleet.Reservations![0].Instances![1], fleet.Reservations![0].Instances![0]];
+      mockEC2Client
+        .on(DescribeInstancesCommand)
+        .resolvesOnce({ Reservations: [{ Instances: [repo] }], NextToken: 'page-2' })
+        .resolvesOnce({ Reservations: [{ Instances: [org] }] });
+      const resp = await listEC2Runners({ runnerType: 'Org', runnerOwner: ORG_NAME });
+      expect(ids(resp)).toEqual(['i-org']);
+      expect(mockEC2Client).toHaveReceivedCommandTimes(DescribeInstancesCommand, 2);
+      expect(mockEC2Client).toHaveReceivedNthCommandWith(2, DescribeInstancesCommand, { NextToken: 'page-2' });
     });
-    mockEC2Client.on(DescribeInstancesCommand).resolves(mockRunningInstances);
-    await listEC2Runners({ environment: ENVIRONMENT, orphan: true });
-    expect(mockEC2Client).toHaveReceivedCommandWith(DescribeInstancesCommand, {
-      Filters: [
-        { Name: 'instance-state-name', Values: ['running', 'pending'] },
-        { Name: 'tag:ghr:environment', Values: [ENVIRONMENT] },
-        { Name: 'tag:ghr:orphan', Values: ['true'] },
-        { Name: 'tag:ghr:Application', Values: ['github-action-runner'] },
-      ],
+
+    it('returns only runner instances when no filter is given', async () => {
+      expect(ids(await listEC2Runners())).toEqual(['i-org', 'i-orphan', 'i-other-env', 'i-repo']);
+    });
+
+    it('filters instances on repo name', async () => {
+      const resp = await listEC2Runners({ runnerType: 'Repo', runnerOwner: REPO_NAME, environment: undefined });
+      expect(ids(resp)).toEqual(['i-repo']);
+    });
+
+    it('filters instances on org name', async () => {
+      const resp = await listEC2Runners({ runnerType: 'Org', runnerOwner: ORG_NAME, environment: undefined });
+      expect(ids(resp)).toEqual(['i-org', 'i-orphan', 'i-other-env']);
+    });
+
+    it('ignores runnerType without runnerOwner', async () => {
+      expect(ids(await listEC2Runners({ runnerType: 'Repo' }))).toEqual(['i-org', 'i-orphan', 'i-other-env', 'i-repo']);
+    });
+
+    it('filters instances on environment', async () => {
+      expect(ids(await listEC2Runners({ environment: ENVIRONMENT }))).toEqual(['i-org', 'i-orphan', 'i-repo']);
+    });
+
+    it('filters instances on environment and orphan', async () => {
+      expect(ids(await listEC2Runners({ environment: ENVIRONMENT, orphan: true }))).toEqual(['i-orphan']);
     });
   });
 
@@ -208,7 +231,7 @@ describe('list instances', () => {
     expect(resp.length).toBe(0);
   });
 
-  it('Instances with no tags.', async () => {
+  it('Instances with no tags are not runners.', async () => {
     const noInstances: DescribeInstancesResult = {
       Reservations: [
         {
@@ -224,17 +247,14 @@ describe('list instances', () => {
     };
     mockEC2Client.on(DescribeInstancesCommand).resolves(noInstances);
     const resp = await listEC2Runners();
-    expect(resp.length).toBe(1);
+    expect(resp.length).toBe(0);
   });
 
   it('Filter instances for state running.', async () => {
     mockEC2Client.on(DescribeInstancesCommand).resolves(mockRunningInstances);
     await listEC2Runners({ statuses: ['running'] });
     expect(mockEC2Client).toHaveReceivedCommandWith(DescribeInstancesCommand, {
-      Filters: [
-        { Name: 'instance-state-name', Values: ['running'] },
-        { Name: 'tag:ghr:Application', Values: ['github-action-runner'] },
-      ],
+      Filters: [{ Name: 'instance-state-name', Values: ['running'] }],
     });
   });
 
@@ -242,30 +262,66 @@ describe('list instances', () => {
     mockEC2Client.on(DescribeInstancesCommand).resolves(mockRunningInstances);
     await listEC2Runners({ statuses: undefined });
     expect(mockEC2Client).toHaveReceivedCommandWith(DescribeInstancesCommand, {
-      Filters: [
-        { Name: 'instance-state-name', Values: ['running', 'pending'] },
-        { Name: 'tag:ghr:Application', Values: ['github-action-runner'] },
-      ],
+      Filters: [{ Name: 'instance-state-name', Values: ['running', 'pending'] }],
     });
   });
 });
 
-describe('terminate runner', () => {
+describe('terminateRunners', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockEC2Client.reset();
   });
-  it('calls terminate instances with the right instance ids', async () => {
-    mockEC2Client.on(TerminateInstancesCommand).resolves({});
-    const runner: RunnerInfo = {
-      instanceId: 'instance-2',
-      owner: 'owner-2',
-      type: 'Repo',
-    };
-    await terminateRunner(runner.instanceId);
 
-    expect(mockEC2Client).toHaveReceivedCommandWith(TerminateInstancesCommand, {
-      InstanceIds: [runner.instanceId],
+  it('does nothing for empty list', async () => {
+    await terminateRunners([]);
+    expect(mockEC2Client).not.toHaveReceivedCommand(TerminateInstancesCommand);
+  });
+
+  it('issues one EC2 call for a small batch', async () => {
+    mockEC2Client.on(TerminateInstancesCommand).resolves({
+      TerminatingInstances: [
+        { InstanceId: 'i-1', CurrentState: { Name: 'shutting-down' } },
+        { InstanceId: 'i-2', CurrentState: { Name: 'shutting-down' } },
+      ],
     });
+    await terminateRunners(['i-1', 'i-2']);
+    expect(mockEC2Client).toHaveReceivedCommandTimes(TerminateInstancesCommand, 1);
+    expect(mockEC2Client).toHaveReceivedCommandWith(TerminateInstancesCommand, {
+      InstanceIds: ['i-1', 'i-2'],
+    });
+  });
+
+  it('chunks into batches of 100 for large lists', async () => {
+    mockEC2Client.on(TerminateInstancesCommand).resolves({});
+    const ids = Array.from({ length: 150 }, (_, i) => `i-${i}`);
+    await terminateRunners(ids);
+    expect(mockEC2Client).toHaveReceivedCommandTimes(TerminateInstancesCommand, 2);
+    expect(mockEC2Client).toHaveReceivedNthCommandWith(1, TerminateInstancesCommand, {
+      InstanceIds: ids.slice(0, 100),
+    });
+    expect(mockEC2Client).toHaveReceivedNthCommandWith(2, TerminateInstancesCommand, {
+      InstanceIds: ids.slice(100),
+    });
+  });
+
+  it('retries individually on batch error and terminates good instances', async () => {
+    // i-bad always throws; i-good and i-also-good succeed
+    mockEC2Client
+      .on(TerminateInstancesCommand, { InstanceIds: ['i-good', 'i-bad', 'i-also-good'] })
+      .rejects(new Error('InvalidInstanceID.NotFound'))
+      .on(TerminateInstancesCommand, { InstanceIds: ['i-bad'] })
+      .rejects(new Error('InvalidInstanceID.NotFound'))
+      .on(TerminateInstancesCommand, { InstanceIds: ['i-good'] })
+      .resolves({})
+      .on(TerminateInstancesCommand, { InstanceIds: ['i-also-good'] })
+      .resolves({});
+
+    await terminateRunners(['i-good', 'i-bad', 'i-also-good']);
+
+    // good instances must have been terminated despite the bad id
+    expect(mockEC2Client).toHaveReceivedCommandWith(TerminateInstancesCommand, { InstanceIds: ['i-good'] });
+    expect(mockEC2Client).toHaveReceivedCommandWith(TerminateInstancesCommand, { InstanceIds: ['i-also-good'] });
   });
 });
 

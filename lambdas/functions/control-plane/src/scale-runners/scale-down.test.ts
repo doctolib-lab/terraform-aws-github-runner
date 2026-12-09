@@ -5,7 +5,7 @@ import nock from 'nock';
 
 import { RunnerInfo, RunnerList } from '../aws/runners.d';
 import * as ghAuth from '../github/auth';
-import { listEC2Runners, terminateRunner, tag, untag } from './../aws/runners';
+import { listEC2Runners, terminateRunners, tag, untag } from './../aws/runners';
 import { githubCache } from './cache';
 import { newestFirstStrategy, oldestFirstStrategy, scaleDown } from './scale-down';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
@@ -37,7 +37,7 @@ vi.mock('./../aws/runners', async (importOriginal) => {
     ...actual,
     tag: vi.fn(),
     untag: vi.fn(),
-    terminateRunner: vi.fn(),
+    terminateRunners: vi.fn(),
     listEC2Runners: vi.fn(),
   };
 });
@@ -45,6 +45,7 @@ vi.mock('./../github/auth', async () => ({
   createGithubAppAuth: vi.fn(),
   createGithubInstallationAuth: vi.fn(),
   createOctokitClient: vi.fn(),
+  getStoredInstallationId: vi.fn().mockResolvedValue(undefined),
 }));
 
 vi.mock('./cache', async () => ({
@@ -67,7 +68,7 @@ const mockCreateClient = vi.mocked(ghAuth.createOctokitClient);
 const mockListRunners = vi.mocked(listEC2Runners);
 const mockTagRunners = vi.mocked(tag);
 const mockUntagRunners = vi.mocked(untag);
-const mockTerminateRunners = vi.mocked(terminateRunner);
+const mockTerminateRunners = vi.mocked(terminateRunners);
 
 export interface TestData {
   repositoryName: string;
@@ -169,6 +170,7 @@ describe('Scale down runners', () => {
       token: 'token',
       appId: 1,
       expiresAt: 'some-date',
+      appIndex: 0,
     });
     mockedInstallationAuth.mockResolvedValue({
       type: 'token',
@@ -206,7 +208,7 @@ describe('Scale down runners', () => {
         expect(listEC2Runners).toHaveBeenCalledWith({
           environment: ENVIRONMENT,
         });
-        expect(terminateRunner).not.toHaveBeenCalled();
+        expect(terminateRunners).not.toHaveBeenCalled();
         expect(mockOctokit.apps.getRepoInstallation).not.toHaveBeenCalled();
         expect(mockOctokit.apps.getRepoInstallation).not.toHaveBeenCalled();
       });
@@ -301,7 +303,7 @@ describe('Scale down runners', () => {
         await scaleDown();
 
         // assert
-        expect(terminateRunner).not.toHaveBeenCalled();
+        expect(terminateRunners).not.toHaveBeenCalled();
         checkNonTerminated(runners);
       });
 
@@ -373,6 +375,58 @@ describe('Scale down runners', () => {
         checkNonTerminated(runners);
       });
 
+      it('Should untag orphan (Non JIT) that is present in the GitHub runner list instead of terminating it', async () => {
+        // arrange
+        const orphanRunner = createRunnerTestData('orphan-listed', type, MINIMUM_BOOT_TIME + 1, true, true, false);
+        const runners = [orphanRunner];
+
+        mockGitHubRunners(runners);
+        mockAwsRunners(runners);
+
+        // act
+        await scaleDown();
+
+        // assert
+        expect(mockUntagRunners).toHaveBeenCalledWith(orphanRunner.instanceId, [{ Key: 'ghr:orphan', Value: 'true' }]);
+        checkTerminated(runners);
+        checkNonTerminated(runners);
+      });
+
+      it('Should terminate orphan (Non JIT) that is listed as offline and busy', async () => {
+        // arrange
+        const orphanRunner = createRunnerTestData('orphan-zombie', type, MINIMUM_BOOT_TIME + 1, true, true, true);
+        const runners = [orphanRunner];
+
+        mockOctokit.paginate.mockResolvedValue([
+          { id: orphanRunner.instanceId, name: orphanRunner.instanceId, status: 'offline', busy: true },
+        ]);
+        mockAwsRunners(runners);
+
+        // act
+        await scaleDown();
+
+        // assert
+        expect(mockUntagRunners).not.toHaveBeenCalled();
+        checkTerminated(runners);
+        checkNonTerminated(runners);
+      });
+
+      it('Should not terminate orphan (Non JIT) when the GitHub runner list cannot be fetched', async () => {
+        // arrange
+        const orphanRunner = createRunnerTestData('orphan-list-error', type, MINIMUM_BOOT_TIME + 1, false, true, false);
+        const runners = [orphanRunner];
+
+        mockOctokit.paginate.mockRejectedValue(new Error('list failed'));
+        mockAwsRunners(runners);
+
+        // act
+        await scaleDown();
+
+        // assert
+        checkTerminated(runners);
+        checkNonTerminated(runners);
+      });
+
       it('Should test if orphaned runner, untag if online and busy, else terminate (JIT)', async () => {
         // arrange
         const orphanRunner = createRunnerTestData(
@@ -405,7 +459,7 @@ describe('Scale down runners', () => {
 
         // assert
         expect(mockUntagRunners).toHaveBeenCalledWith(orphanRunner.instanceId, [{ Key: 'ghr:orphan', Value: 'true' }]);
-        expect(mockTerminateRunners).not.toHaveBeenCalledWith(orphanRunner.instanceId);
+        expect(mockTerminateRunners.mock.calls.flatMap((c) => c[0] as string[])).not.toContain(orphanRunner.instanceId);
 
         // arrange
         if (type === 'Repo') {
@@ -422,7 +476,7 @@ describe('Scale down runners', () => {
         await scaleDown();
 
         // assert
-        expect(mockTerminateRunners).toHaveBeenCalledWith(orphanRunner.instanceId);
+        expect(mockTerminateRunners.mock.calls.flatMap((c) => c[0] as string[])).toContain(orphanRunner.instanceId);
       });
 
       it('Should handle 404 error when checking orphaned runner (JIT) - treat as orphaned', async () => {
@@ -461,7 +515,7 @@ describe('Scale down runners', () => {
         await scaleDown();
 
         // assert - should terminate since 404 means runner doesn't exist on GitHub
-        expect(mockTerminateRunners).toHaveBeenCalledWith(orphanRunner.instanceId);
+        expect(mockTerminateRunners.mock.calls.flatMap((c) => c[0] as string[])).toContain(orphanRunner.instanceId);
       });
 
       it('Should handle 404 error when checking runner busy state - treat as not busy', async () => {
@@ -537,7 +591,8 @@ describe('Scale down runners', () => {
         await expect(scaleDown()).resolves.not.toThrow();
 
         // Should not terminate since the error was not a 404
-        expect(terminateRunner).not.toHaveBeenCalledWith(orphanRunner.instanceId);
+        const calledIdsAfterError = mockTerminateRunners.mock.calls.flatMap((call) => call[0] as string[]);
+        expect(calledIdsAfterError).not.toContain(orphanRunner.instanceId);
       });
 
       it(`Should ignore errors when termination orphan fails.`, async () => {
@@ -662,15 +717,39 @@ describe('Scale down runners', () => {
           await scaleDown();
 
           // assert
+          const allCalledIds = mockTerminateRunners.mock.calls.flatMap((call) => call[0] as string[]);
           const runnersToTerminate = runners.filter((r) => r.shouldBeTerminated);
           for (const toTerminate of runnersToTerminate) {
-            expect(terminateRunner).toHaveBeenCalledWith(toTerminate.instanceId);
+            expect(allCalledIds).toContain(toTerminate.instanceId);
           }
 
           const runnersNotToTerminate = runners.filter((r) => !r.shouldBeTerminated);
           for (const notTerminated of runnersNotToTerminate) {
-            expect(terminateRunner).not.toHaveBeenCalledWith(notTerminated.instanceId);
+            expect(allCalledIds).not.toContain(notTerminated.instanceId);
           }
+        });
+
+        it(`Should not let a busy runner use an idle slot with ${evictionStrategy} eviction strategy`, async () => {
+          // setup
+          const busyRunnerTime =
+            evictionStrategy === 'oldest_first'
+              ? MINIMUM_TIME_RUNNING_IN_MINUTES + 1
+              : MINIMUM_TIME_RUNNING_IN_MINUTES + 5;
+          const runners = [
+            createRunnerTestData('busy-1', type, busyRunnerTime, true, false, false),
+            createRunnerTestData('idle-1', type, MINIMUM_TIME_RUNNING_IN_MINUTES + 3, true, false, false),
+          ];
+
+          mockOctokit.paginate.mockResolvedValue(
+            runners.map((r) => ({ id: r.instanceId, name: r.instanceId, busy: r.instanceId.includes('busy') })),
+          );
+          mockAwsRunners(runners);
+
+          // act
+          await scaleDown();
+
+          // assert
+          expect(mockTerminateRunners).not.toHaveBeenCalled();
         });
       });
     });
@@ -773,6 +852,93 @@ describe('Scale down runners', () => {
       expect(runnersTest[2].launchTime).not.toBeDefined();
     });
   });
+
+  describe('Runner group scoped listing', () => {
+    const GROUP_ROUTE = 'GET /orgs/{org}/actions/runner-groups/{runner_group_id}/runners';
+
+    beforeEach(() => {
+      process.env.RUNNER_GROUP_ID = '42';
+      process.env.RUNNER_GROUP_NAME = 'runners-production';
+    });
+
+    it('lists the runners of the runner group instead of the runners of the org, and scales down as usual.', async () => {
+      const runners = [
+        createRunnerTestData('idle-1', 'Org', MINIMUM_TIME_RUNNING_IN_MINUTES - 1, true, false, false),
+        createRunnerTestData('idle-2', 'Org', MINIMUM_TIME_RUNNING_IN_MINUTES + 4, true, false, true),
+        createRunnerTestData('busy-1', 'Org', MINIMUM_TIME_RUNNING_IN_MINUTES + 3, true, false, false),
+      ];
+      mockGitHubRunners(runners);
+      mockAwsRunners(runners);
+
+      await scaleDown();
+
+      expect(mockOctokit.paginate).toHaveBeenCalledWith(GROUP_ROUTE, expect.objectContaining({ runner_group_id: 42 }));
+      expect(mockOctokit.paginate).not.toHaveBeenCalledWith(
+        mockOctokit.actions.listSelfHostedRunnersForOrg,
+        expect.anything(),
+      );
+      checkTerminated(runners);
+      checkNonTerminated(runners);
+    });
+
+    it('lists all the org runners when GitHub cannot show the group.', async () => {
+      const runners = [createRunnerTestData('idle-2', 'Org', MINIMUM_TIME_RUNNING_IN_MINUTES + 4, true, false, true)];
+      mockAwsRunners(runners);
+      mockOctokit.paginate.mockImplementation(async (route: unknown) => {
+        if (route === GROUP_ROUTE) {
+          throw Object.assign(new Error('Not Found'), { status: 404 });
+        }
+        return runners.map((r) => ({ id: r.instanceId, name: r.instanceId }));
+      });
+
+      await scaleDown();
+
+      expect(mockOctokit.paginate).toHaveBeenCalledWith(
+        mockOctokit.actions.listSelfHostedRunnersForOrg,
+        expect.objectContaining({ per_page: 100 }),
+      );
+      checkTerminated(runners);
+    });
+
+    it('does not use the runner group for Repo runners.', async () => {
+      const runners = [createRunnerTestData('idle-2', 'Repo', MINIMUM_TIME_RUNNING_IN_MINUTES + 4, true, false, true)];
+      mockGitHubRunners(runners);
+      mockAwsRunners(runners);
+
+      await scaleDown();
+
+      expect(mockOctokit.paginate).not.toHaveBeenCalledWith(GROUP_ROUTE, expect.anything());
+      expect(mockOctokit.paginate).toHaveBeenCalledWith(
+        mockOctokit.actions.listSelfHostedRunnersForRepo,
+        expect.anything(),
+      );
+      checkTerminated(runners);
+    });
+  });
+
+  describe('Multi-app round-robin', () => {
+    it('passes the same appIndex to createGithubInstallationAuth', async () => {
+      mockedAppAuth.mockResolvedValue({
+        type: 'app',
+        token: 'token',
+        appId: 42,
+        expiresAt: 'some-date',
+        appIndex: 1,
+      });
+
+      const runners = [createRunnerTestData('idle-1', 'Org', MINIMUM_TIME_RUNNING_IN_MINUTES + 1, true, false, true)];
+      mockGitHubRunners(runners);
+      mockAwsRunners(runners);
+
+      await scaleDown();
+
+      expect(mockedInstallationAuth).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.any(String),
+        1, // appIndex must match the one from createGithubAppAuth
+      );
+    });
+  });
 });
 
 function mockAwsRunners(runners: RunnerTestItem[]) {
@@ -783,17 +949,16 @@ function mockAwsRunners(runners: RunnerTestItem[]) {
 
 function checkNonTerminated(runners: RunnerTestItem[]) {
   const notTerminated = runners.filter((r) => !r.shouldBeTerminated);
-  for (const toTerminate of notTerminated) {
-    expect(terminateRunner).not.toHaveBeenCalledWith(toTerminate.instanceId);
+  const allCalledIds = mockTerminateRunners.mock.calls.flatMap((call) => call[0] as string[]);
+  for (const r of notTerminated) {
+    expect(allCalledIds).not.toContain(r.instanceId);
   }
 }
 
 function checkTerminated(runners: RunnerTestItem[]) {
-  const runnersToTerminate = runners.filter((r) => r.shouldBeTerminated);
-  expect(terminateRunner).toHaveBeenCalledTimes(runnersToTerminate.length);
-  for (const toTerminate of runnersToTerminate) {
-    expect(terminateRunner).toHaveBeenCalledWith(toTerminate.instanceId);
-  }
+  const idsToTerminate = runners.filter((r) => r.shouldBeTerminated).map((r) => r.instanceId);
+  const allCalledIds = mockTerminateRunners.mock.calls.flatMap((call) => call[0] as string[]);
+  expect([...allCalledIds].sort()).toEqual([...idsToTerminate].sort());
 }
 
 function mockGitHubRunners(runners: RunnerTestItem[]) {

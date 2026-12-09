@@ -36,6 +36,38 @@ variable "github_app" {
 }
 
 
+variable "additional_github_apps" {
+  description = <<-EOF
+    Additional GitHub Apps for round-robin API rate limit distribution.
+
+    The primary app (var.github_app) is always included and is the one whose
+    webhook secret is used for incoming webhook signature validation. Only the
+    primary app needs a webhook configured in GitHub.
+
+    Additional apps listed here are used exclusively by the control-plane
+    lambdas (scale-up, scale-down, pool, job-retry) which randomly select an
+    app for each GitHub API call. Each additional app must be installed on the
+    same repositories/organizations as the primary app.
+  EOF
+  type = list(object({
+    key_base64          = optional(string)
+    key_base64_ssm      = optional(object({ arn = string, name = string }))
+    id                  = optional(string)
+    id_ssm              = optional(object({ arn = string, name = string }))
+    installation_id     = optional(string)
+    installation_id_ssm = optional(object({ arn = string, name = string }))
+  }))
+  default = []
+  validation {
+    condition = alltrue([
+      for app in var.additional_github_apps :
+      (app.key_base64 != null || app.key_base64_ssm != null) &&
+      (app.id != null || app.id_ssm != null)
+    ])
+    error_message = "Each additional GitHub app must provide either key_base64 or key_base64_ssm, and either id or id_ssm."
+  }
+}
+
 variable "prefix" {
   description = "The prefix used for naming resources"
   type        = string
@@ -106,6 +138,7 @@ variable "multi_runner_config" {
       runner_disable_default_labels           = optional(bool, false)
       runner_extra_labels                     = optional(list(string), [])
       runner_group_name                       = optional(string, "Default")
+      runner_group_id                         = optional(number, null)
       runner_name_prefix                      = optional(string, "")
       runner_run_as                           = optional(string, "ec2-user")
       runners_maximum_count                   = number
@@ -133,8 +166,9 @@ variable "multi_runner_config" {
         evictionStrategy = optional(string, "oldest_first")
       })), [])
       cpu_options = optional(object({
-        core_count       = number
-        threads_per_core = number
+        core_count            = number
+        threads_per_core      = number
+        nested_virtualization = optional(bool)
       }), null)
       placement = optional(object({
         affinity                = optional(string)
@@ -152,6 +186,7 @@ variable "multi_runner_config" {
         prefix_log_group = bool
         file_path        = string
         log_stream_name  = string
+        log_class        = optional(string, "STANDARD")
       })), null)
       block_device_mappings = optional(list(object({
         delete_on_termination = optional(bool, true)
@@ -226,6 +261,7 @@ variable "multi_runner_config" {
         runner_disable_default_labels: "Disable default labels for the runners (os, architecture and `self-hosted`). If enabled, the runner will only have the extra labels provided in `runner_extra_labels`. In case you on own start script is used, this configuration parameter needs to be parsed via SSM."
         runner_extra_labels: "Extra (custom) labels for the runners (GitHub). Separate each label by a comma. Labels checks on the webhook can be enforced by setting `multi_runner_config.matcherConfig.exactMatch`. GitHub read-only labels should not be provided."
         runner_group_name: "Name of the runner group."
+        runner_group_id: "Id of the runner group `runner_group_name`. When set, the scale-down and pool lambdas only list the runners of that group instead of all the runners of the organization. The id is used as given and is not checked against `runner_group_name`: a wrong id makes the lambdas list the runners of another group. If GitHub cannot show the group (HTTP 404 or 403) all the runners of the organization are listed."
         runner_name_prefix: "Prefix for the GitHub runner name."
         runner_run_as: "Run the GitHub actions agent as user."
         runners_maximum_count: "The maximum number of runners that will be created. Setting the variable to `-1` desiables the maximum check."
@@ -324,6 +360,17 @@ variable "logging_kms_key_id" {
   description = "Specifies the kms key id to encrypt the logs with"
   type        = string
   default     = null
+}
+
+variable "log_class" {
+  description = "The log class of the CloudWatch log groups. Valid values are `STANDARD` or `INFREQUENT_ACCESS`."
+  type        = string
+  default     = "STANDARD"
+
+  validation {
+    condition     = contains(["STANDARD", "INFREQUENT_ACCESS"], var.log_class)
+    error_message = "`log_class` must be either `STANDARD` or `INFREQUENT_ACCESS`."
+  }
 }
 
 variable "lambda_s3_bucket" {
@@ -757,4 +804,15 @@ variable "parameter_store_tags" {
   description = "Map of tags that will be added to all the SSM Parameter Store parameters created by the Lambda function."
   type        = map(string)
   default     = {}
+}
+
+variable "ssm_token_expiration_minutes" {
+  description = "When set, the runner registration tokens (or JIT configs) written to SSM Parameter Store use the Advanced tier with an Expiration policy and are deleted by SSM after this many minutes, so runners do not have to delete them. Null keeps Standard parameters that are cleaned by the SSM housekeeper."
+  type        = number
+  default     = null
+
+  validation {
+    condition     = var.ssm_token_expiration_minutes == null ? true : var.ssm_token_expiration_minutes >= 1 && floor(var.ssm_token_expiration_minutes) == var.ssm_token_expiration_minutes
+    error_message = "ssm_token_expiration_minutes must be null or a whole number of minutes, at least 1."
+  }
 }
