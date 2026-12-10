@@ -367,4 +367,56 @@ describe('ConfigLoader Tests', () => {
       await expect(ConfigDispatcher.load()).rejects.toThrow('Failed to load config: Matcher config is empty');
     });
   });
+
+  describe('Failed loads are not cached', () => {
+    const matcherConfig: RunnerMatcherConfig[] = [
+      { id: '1', arn: 'arn:aws:sqs:queue1', matcherConfig: { labelMatchers: [['x']], exactMatch: true } },
+    ];
+
+    beforeEach(() => {
+      process.env.PARAMETER_RUNNER_MATCHER_CONFIG_PATH = '/path/to/matcher/config';
+    });
+
+    it('loads the config again after a failed load', async () => {
+      vi.mocked(getParameter)
+        .mockRejectedValueOnce(new Error('Parameter not found'))
+        .mockResolvedValueOnce(JSON.stringify(matcherConfig));
+
+      await expect(ConfigDispatcher.load()).rejects.toThrow('Parameter not found');
+      const config: ConfigDispatcher = await ConfigDispatcher.load();
+
+      expect(config.matcherConfig).toEqual(matcherConfig);
+      expect(getParameter).toHaveBeenCalledTimes(2);
+    });
+
+    it('throws on every call while the config cannot be loaded', async () => {
+      vi.mocked(getParameter).mockRejectedValue(new Error('Parameter not found'));
+
+      for (let i = 0; i < 3; i++) {
+        await expect(ConfigDispatcher.load()).rejects.toThrow('Parameter not found');
+      }
+      expect(getParameter).toHaveBeenCalledTimes(3);
+    });
+
+    it('keeps the config after a successful load', async () => {
+      vi.mocked(getParameter).mockResolvedValue(JSON.stringify(matcherConfig));
+
+      const first: ConfigDispatcher = await ConfigDispatcher.load();
+      const second: ConfigDispatcher = await ConfigDispatcher.load();
+
+      expect(second).toBe(first);
+      expect(getParameter).toHaveBeenCalledTimes(1);
+    });
+
+    it('logs a failed load as an error', async () => {
+      const errorSpy = vi.spyOn(logger, 'error');
+      vi.mocked(getParameter).mockRejectedValue(new Error('Parameter not found'));
+
+      await expect(ConfigDispatcher.load()).rejects.toThrow();
+
+      expect(errorSpy).toHaveBeenCalledWith('Failed to load config', {
+        errors: expect.arrayContaining([expect.stringContaining('Parameter not found')]),
+      });
+    });
+  });
 });
