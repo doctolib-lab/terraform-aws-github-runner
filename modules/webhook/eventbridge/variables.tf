@@ -47,7 +47,6 @@ variable "config" {
       arn     = string
       version = string
     }))
-    ssm_parameter_runner_matcher_config_arn_pattern = string
-    accept_events                                   = optional(list(string), null)
+    accept_events = optional(list(string), null)
   })
 }
