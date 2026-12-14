@@ -17,17 +17,18 @@ abstract class BaseConfig {
 
   static async load<T extends BaseConfig>(): Promise<T> {
     if (!this.instance) {
-      // Cache only a successful load.
-      const instance = new (this as unknown as { new (): T })();
-      await instance.loadConfig();
+      this.instance = new (this as unknown as { new (): T })();
+      await this.instance.loadConfig();
 
-      if (instance.configLoadingErrors.length > 0) {
-        logger.error('Failed to load config', { errors: instance.configLoadingErrors });
-        throw new Error(`Failed to load config: ${instance.configLoadingErrors.join(', ')}`);
+      if (this.instance.configLoadingErrors.length > 0) {
+        logger.debug('Failed to load config', {
+          config: this.instance.logOjbect,
+          errors: this.instance.configLoadingErrors,
+        });
+        throw new Error(`Failed to load config: ${this.instance.configLoadingErrors.join(', ')}`);
       }
 
-      this.instance = instance;
-      logger.debug('Config loaded', { config: instance.logOjbect() });
+      logger.debug('Config loaded', { config: this.instance.logOjbect() });
     } else {
       logger.debug('Config already loaded', { config: this.instance.logOjbect() });
     }
