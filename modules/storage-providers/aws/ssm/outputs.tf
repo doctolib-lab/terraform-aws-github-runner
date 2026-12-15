@@ -30,7 +30,7 @@ output "additional_app_parameters" {
         name = app.key_base64_ssm != null ? app.key_base64_ssm.name : aws_ssm_parameter.additional_github_app_key_base64[tostring(idx)].name
         arn  = app.key_base64_ssm != null ? app.key_base64_ssm.arn : aws_ssm_parameter.additional_github_app_key_base64[tostring(idx)].arn
       }
-      installation_id = app.installation_id != null || app.installation_id_ssm != null ? {
+      installation_id = nonsensitive(app.installation_id != null) || app.installation_id_ssm != null ? {
         name = app.installation_id_ssm != null ? app.installation_id_ssm.name : aws_ssm_parameter.additional_github_app_installation_id[tostring(idx)].name
         arn  = app.installation_id_ssm != null ? app.installation_id_ssm.arn : aws_ssm_parameter.additional_github_app_installation_id[tostring(idx)].arn
       } : null
