@@ -119,6 +119,11 @@ resource "aws_ssm_parameter" "runner_ami_id" {
 resource "aws_launch_template" "runner" {
   name = "${var.prefix}-action-runner"
 
+  # The AWS provider only sends credit_specification when the template has its own
+  # burstable instance_type, otherwise it silently drops it and T instances launch
+  # in the account default (unlimited). The fleet overrides still choose the real type.
+  instance_type = var.credit_specification != null ? try(var.instance_types[0], null) : null
+
   dynamic "block_device_mappings" {
     for_each = var.block_device_mappings != null ? var.block_device_mappings : []
     content {
