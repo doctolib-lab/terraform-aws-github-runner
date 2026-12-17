@@ -49,6 +49,7 @@ const mockOctokit = {
     getSelfHostedRunnerForRepo: vi.fn(),
   },
   paginate: vi.fn(),
+  request: vi.fn(),
 };
 
 const mockComputeProvider = {
@@ -1108,6 +1109,37 @@ describe('Scale down runners', () => {
         expect(mockTerminateRunners).not.toHaveBeenCalled();
         expect(mockOctokit.actions.deleteSelfHostedRunnerFromOrg).not.toHaveBeenCalled();
         expect(mockOctokit.actions.deleteSelfHostedRunnerFromRepo).not.toHaveBeenCalled();
+      });
+
+      it.runIf(type === 'Org')('lists only the configured runner group to confirm a 404', async () => {
+        process.env.RUNNER_GROUP_ID = '26';
+        const runner = createRunnerTestData(
+          'group-access',
+          type,
+          MINIMUM_BOOT_TIME + 1,
+          false,
+          true,
+          true,
+          undefined,
+          1234567890,
+        );
+        mockGitHubRunners([]);
+        mockProviderRunners([runner]);
+        mockOctokit.actions.getSelfHostedRunnerForOrg.mockRejectedValueOnce(
+          new RequestError('Not found', 404, {
+            request: { method: 'GET', url: 'https://api.github.com/test', headers: {} },
+          }),
+        );
+        mockOctokit.request.mockResolvedValueOnce({
+          data: { runners: [{ id: 1234567890, busy: true, name: runner.id }] },
+        });
+        await scaleDown();
+        expect(mockOctokit.request).toHaveBeenCalledWith(
+          'GET /orgs/{org}/actions/runner-groups/{runner_group_id}/runners',
+          expect.objectContaining({ runner_group_id: 26, per_page: 100, page: 1 }),
+        );
+        expect(mockOctokit.actions.listSelfHostedRunnersForOrg).not.toHaveBeenCalled();
+        expect(mockTerminateRunners).not.toHaveBeenCalled();
       });
 
       it('retains an orphan when the deadline expires before collection access verification', async () => {
