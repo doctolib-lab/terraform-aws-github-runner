@@ -298,6 +298,41 @@ describe('Scale down runners', () => {
     expect(mockTerminateRunners).toHaveBeenCalledWith(runner.id);
   });
 
+  it.each([404, 403])('lists the whole org when GitHub cannot show the runner group (HTTP %i)', async (status) => {
+    process.env.RUNNER_GROUP_ID = '26';
+    const runner = createRunnerTestData('group-fallback', 'Org', 60, true, false, true);
+    mockOctokit.paginate.mockImplementation(async (route: unknown) => {
+      if (route === 'GET /orgs/{org}/actions/runner-groups/{runner_group_id}/runners') {
+        throw Object.assign(new Error('Not Found'), { status });
+      }
+      return [{ id: runner.id, name: runner.id }];
+    });
+    mockListRunners.mockResolvedValueOnce([]).mockResolvedValueOnce([runner]).mockResolvedValue([]);
+    await scaleDown();
+    expect(mockOctokit.paginate).toHaveBeenCalledWith(
+      mockOctokit.actions.listSelfHostedRunnersForOrg,
+      expect.objectContaining({ per_page: 100 }),
+    );
+    expect(mockTerminateRunners).toHaveBeenCalledWith(runner.id);
+  });
+
+  it('does not use the runner group for Repo runners', async () => {
+    process.env.RUNNER_GROUP_ID = '26';
+    const runner = createRunnerTestData('group-repo', 'Repo', 60, true, false, true);
+    mockGitHubRunners([runner]);
+    mockListRunners.mockResolvedValueOnce([]).mockResolvedValueOnce([runner]).mockResolvedValue([]);
+    await scaleDown();
+    expect(mockOctokit.paginate).not.toHaveBeenCalledWith(
+      'GET /orgs/{org}/actions/runner-groups/{runner_group_id}/runners',
+      expect.anything(),
+    );
+    expect(mockOctokit.paginate).toHaveBeenCalledWith(
+      mockOctokit.actions.listSelfHostedRunnersForRepo,
+      expect.anything(),
+    );
+    expect(mockTerminateRunners).toHaveBeenCalledWith(runner.id);
+  });
+
   it.each([false, true])(
     'retains a busy legacy suffix match after an expected-name miss (orphan: %s)',
     async (orphan) => {
