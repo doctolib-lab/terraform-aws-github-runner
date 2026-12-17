@@ -119,6 +119,8 @@ resource "aws_ssm_parameter" "runner_ami_id" {
 resource "aws_launch_template" "runner" {
   name = "${var.prefix}-action-runner"
 
+  instance_type = var.credit_specification != null ? try(var.instance_types[0], null) : null
+
   dynamic "block_device_mappings" {
     for_each = var.block_device_mappings != null ? var.block_device_mappings : []
     content {
