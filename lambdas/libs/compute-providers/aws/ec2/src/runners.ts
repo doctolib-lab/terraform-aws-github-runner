@@ -77,7 +77,8 @@ export function createEc2RunnerClient(ec2Client: EC2Client): Ec2RunnerClient {
                 ...constructTagFilters({ environment }),
               ],
               NextToken: nextToken,
-              MaxResults: 100,
+              // MaxResults counts scanned instances, not matches, so small pages mean many mostly empty calls.
+              MaxResults: 500,
             }),
             { abortSignal: signal },
           );

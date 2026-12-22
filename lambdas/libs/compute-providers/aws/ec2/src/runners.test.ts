@@ -1888,7 +1888,7 @@ describe('resumable EC2 cleanup pages', () => {
     const page = await ec2Operations.listPage!('test-environment', 'current-page');
     expect(mockEC2Client).toHaveReceivedCommandTimes(DescribeInstancesCommand, 1);
     expect(mockEC2Client).toHaveReceivedCommandWith(DescribeInstancesCommand, {
-      MaxResults: 100,
+      MaxResults: 500,
       NextToken: 'current-page',
       Filters: expect.arrayContaining([{ Name: 'tag:ghr:environment', Values: ['test-environment'] }]),
     });
