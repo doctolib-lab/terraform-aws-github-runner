@@ -117,6 +117,8 @@ export interface ScaleDownComputeProvider extends ComputeProvider {
   markOrphan(id: string): Promise<void>;
   unmarkOrphan(id: string): Promise<void>;
   terminate(id: string): Promise<void>;
+  /** Terminate several runners in as few calls as possible; resolves with the IDs that could not be terminated. */
+  terminateMany?(ids: string[]): Promise<string[]>;
   /**
    * Record that the runner was observed idle at `at` (ISO-8601), so a later cycle can tell
    * how long it has read idle. Surfaces back on `RunnerInfo.idleDetectedAt`. Only called

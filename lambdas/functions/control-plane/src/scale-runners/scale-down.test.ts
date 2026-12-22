@@ -786,6 +786,106 @@ describe('Scale down runners', () => {
     });
   });
 
+  describe('batched termination', () => {
+    const mockTerminateMany = vi.fn<NonNullable<ScaleDownComputeProvider['terminateMany']>>();
+
+    beforeEach(() => {
+      mockTerminateMany.mockReset().mockResolvedValue([]);
+    });
+
+    function withPages(...pages: RunnerInfo[][]) {
+      const listPage = vi.fn();
+      pages.forEach((runners, index) =>
+        listPage.mockResolvedValueOnce({
+          runners,
+          nextToken: index < pages.length - 1 ? `page-${index + 2}` : undefined,
+        }),
+      );
+      mockedResolveCapability.mockReturnValue(() => ({
+        ...mockComputeProvider,
+        listPage,
+        terminateMany: mockTerminateMany,
+      }));
+      return listPage;
+    }
+
+    it('terminates the runners of all pages in one call when the scan ends', async () => {
+      const first = createRunnerTestData('first-page', 'Org', 60, true, false, true);
+      const second = createRunnerTestData('second-page', 'Org', 60, true, false, true);
+      mockGitHubRunners([first, second]);
+      withPages([first], [second]);
+      await scaleDown();
+      expect(mockTerminateMany).toHaveBeenCalledTimes(1);
+      expect(mockTerminateMany).toHaveBeenCalledWith([first.id, second.id]);
+      expect(mockTerminateRunners).not.toHaveBeenCalled();
+      expect(scaleLogs.info).toHaveBeenCalledWith(
+        'Scale-down inventory scan finished.',
+        expect.objectContaining({ terminatedRunners: 2, completed: true }),
+      );
+    });
+
+    it('sends a batch every 100 queued runners', async () => {
+      const runners = Array.from({ length: 101 }, (_, i) =>
+        createRunnerTestData(`r${i}`, 'Org', 60, true, false, true),
+      );
+      mockGitHubRunners(runners);
+      withPages(runners);
+      await scaleDown();
+      expect(mockTerminateMany.mock.calls.map(([ids]) => ids.length)).toEqual([100, 1]);
+    });
+
+    it('terminates the queued runners when a later page cannot be listed', async () => {
+      const first = createRunnerTestData('first-page', 'Org', 60, true, false, true);
+      mockGitHubRunners([first]);
+      const listPage = vi
+        .fn()
+        .mockResolvedValueOnce({ runners: [first], nextToken: 'page-2' })
+        .mockRejectedValueOnce(new Error('EC2 listing unavailable'));
+      mockedResolveCapability.mockReturnValue(() => ({
+        ...mockComputeProvider,
+        listPage,
+        terminateMany: mockTerminateMany,
+      }));
+      await expect(scaleDown()).rejects.toThrow('EC2 listing unavailable');
+      expect(mockTerminateMany).toHaveBeenCalledWith([first.id]);
+      expect(scaleLogs.info).toHaveBeenCalledWith(
+        'Scale-down inventory scan finished.',
+        expect.objectContaining({ terminatedRunners: 1, completed: false }),
+      );
+    });
+
+    it('terminates the queued runners when the scan stops for the deadline', async () => {
+      let remaining = 60000;
+      // Scale-down checks the newest runner first.
+      const first = createRunnerTestData('first', 'Org', 60, true, false, true);
+      const second = createRunnerTestData('second', 'Org', 61, true, false, true);
+      mockOctokit.paginate.mockImplementation(async (_method: unknown, { name }: { name: string }) => {
+        if (name === second.id) remaining = 0;
+        return [{ id: name, name }];
+      });
+      withPages([first, second]);
+      await scaleDown(() => remaining);
+      expect(mockTerminateMany).toHaveBeenCalledWith([first.id]);
+      expect(scaleLogs.info).toHaveBeenCalledWith(
+        'Scale-down inventory scan finished.',
+        expect.objectContaining({ terminatedRunners: 1, stoppedForDeadline: true }),
+      );
+    });
+
+    it('does not count the runners that could not be terminated', async () => {
+      const first = createRunnerTestData('first', 'Org', 60, true, false, true);
+      const second = createRunnerTestData('second', 'Org', 60, true, false, true);
+      mockGitHubRunners([first, second]);
+      mockTerminateMany.mockResolvedValue([second.id]);
+      withPages([first, second]);
+      await scaleDown();
+      expect(scaleLogs.info).toHaveBeenCalledWith(
+        'Scale-down inventory scan finished.',
+        expect.objectContaining({ terminatedRunners: 1 }),
+      );
+    });
+  });
+
   it('selects Apps before owner-cache lookup and reuses clients within each App', async () => {
     process.env.SCALE_DOWN_CONFIG = '[]';
     const runners = ['first', 'second', 'third'].map((id) => createRunnerTestData(id, 'Org', 60, true, false, false));

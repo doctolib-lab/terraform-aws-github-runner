@@ -24,5 +24,6 @@ export function createEc2ScaleDownCapability(
     markIdle: (id, at) => ec2Operations.tag(id, [{ Key: IDLE_DETECTED_TAG, Value: at }]),
     unmarkIdle: (id) => ec2Operations.untag(id, [{ Key: IDLE_DETECTED_TAG }]),
     terminate: (id) => ec2Operations.terminate(id),
+    ...(ec2Operations.terminateMany ? { terminateMany: (ids: string[]) => ec2Operations.terminateMany!(ids) } : {}),
   };
 }
