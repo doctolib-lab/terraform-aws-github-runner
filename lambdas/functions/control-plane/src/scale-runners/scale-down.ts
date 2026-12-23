@@ -22,7 +22,6 @@ import type { RunnerInfo, ScaleDownComputeProvider } from './types';
 
 const logger = createChildLogger('scale-down');
 
-// Bounds how long a de-registered runner waits for its batched termination.
 const TERMINATION_BATCH_SIZE = 100;
 
 type OrgRunnerList = Endpoints['GET /orgs/{org}/actions/runners']['response']['data']['runners'];
