@@ -296,6 +296,53 @@ describe('terminate runner', () => {
   });
 });
 
+describe('terminate many runners', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockEC2Client.reset();
+  });
+
+  const terminatedIds = () =>
+    mockEC2Client.commandCalls(TerminateInstancesCommand).map((call) => call.args[0].input.InstanceIds);
+
+  it('terminates all instances in one call', async () => {
+    mockEC2Client.on(TerminateInstancesCommand).resolves({});
+    await expect(ec2Operations.terminateMany!(['i-1', 'i-2', 'i-3'])).resolves.toEqual([]);
+    expect(terminatedIds()).toEqual([['i-1', 'i-2', 'i-3']]);
+  });
+
+  it('sends at most 100 instances per call', async () => {
+    mockEC2Client.on(TerminateInstancesCommand).resolves({});
+    await ec2Operations.terminateMany!(Array.from({ length: 250 }, (_, i) => `i-${i}`));
+    expect(terminatedIds().map((ids) => ids?.length)).toEqual([100, 100, 50]);
+  });
+
+  it('splits a failed call until the instance that fails it is alone', async () => {
+    const notFound = Object.assign(new Error('The instance ID does not exist'), { name: 'InvalidInstanceID.NotFound' });
+    mockEC2Client.on(TerminateInstancesCommand).callsFake(async (input) => {
+      if (input.InstanceIds.includes('i-bad')) throw notFound;
+      return {};
+    });
+    const ids = ['i-1', 'i-2', 'i-3', 'i-bad', 'i-5', 'i-6', 'i-7', 'i-8'];
+    await expect(ec2Operations.terminateMany!(ids)).resolves.toEqual(['i-bad']);
+    const succeeded = terminatedIds().filter((call) => !call?.includes('i-bad'));
+    expect(succeeded.flat().sort()).toEqual(ids.filter((id) => id !== 'i-bad').sort());
+    expect(terminatedIds()).toHaveLength(7);
+  });
+
+  it('does not split a throttled call', async () => {
+    const throttled = Object.assign(new Error('Request limit exceeded.'), { name: 'RequestLimitExceeded' });
+    mockEC2Client.on(TerminateInstancesCommand).rejects(throttled);
+    await expect(ec2Operations.terminateMany!(['i-1', 'i-2', 'i-3'])).resolves.toEqual(['i-1', 'i-2', 'i-3']);
+    expect(terminatedIds()).toHaveLength(1);
+  });
+
+  it('makes no call for an empty list', async () => {
+    await expect(ec2Operations.terminateMany!([])).resolves.toEqual([]);
+    expect(terminatedIds()).toHaveLength(0);
+  });
+});
+
 describe('tag runner', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -1841,7 +1888,7 @@ describe('resumable EC2 cleanup pages', () => {
     const page = await ec2Operations.listPage!('test-environment', 'current-page');
     expect(mockEC2Client).toHaveReceivedCommandTimes(DescribeInstancesCommand, 1);
     expect(mockEC2Client).toHaveReceivedCommandWith(DescribeInstancesCommand, {
-      MaxResults: 100,
+      MaxResults: 500,
       NextToken: 'current-page',
       Filters: expect.arrayContaining([{ Name: 'tag:ghr:environment', Values: ['test-environment'] }]),
     });

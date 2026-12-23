@@ -22,6 +22,8 @@ import type { RunnerInfo, ScaleDownComputeProvider } from './types';
 
 const logger = createChildLogger('scale-down');
 
+const TERMINATION_BATCH_SIZE = 100;
+
 type OrgRunnerList = Endpoints['GET /orgs/{org}/actions/runners']['response']['data']['runners'];
 type RepoRunnerList = Endpoints['GET /repos/{owner}/{repo}/actions/runners']['response']['data']['runners'];
 type RunnerState = OrgRunnerList[number] | RepoRunnerList[number];
@@ -624,10 +626,27 @@ export async function scaleDown(remainingTime = () => Infinity): Promise<void> {
     let terminatedRunners = 0;
     let completed = false;
     const terminate = computeProvider.terminate;
-    computeProvider.terminate = async (id) => {
-      await terminate(id);
-      terminatedRunners++;
+    const terminateMany = computeProvider.terminateMany;
+    const queued: string[] = [];
+    const terminateQueued = async () => {
+      const ids = queued.splice(0);
+      if (!terminateMany || ids.length === 0) return;
+      try {
+        terminatedRunners += ids.length - (await terminateMany(ids)).length;
+      } catch (error) {
+        logger.error(`Failed to terminate runners: ${ids.join(', ')}`, { error });
+      }
     };
+    // A de-registered runner cannot take a job, so its termination can wait for a batched call.
+    computeProvider.terminate = terminateMany
+      ? async (id) => {
+          queued.push(id);
+          if (queued.length >= TERMINATION_BATCH_SIZE) await terminateQueued();
+        }
+      : async (id) => {
+          await terminate(id);
+          terminatedRunners++;
+        };
     let nextToken: string | undefined;
     try {
       do {
@@ -656,6 +675,7 @@ export async function scaleDown(remainingTime = () => Infinity): Promise<void> {
       } while (nextToken);
       completed = !stoppedForDeadline;
     } finally {
+      await terminateQueued();
       logger.info('Scale-down inventory scan finished.', {
         provider: computeProvider.type,
         pages,

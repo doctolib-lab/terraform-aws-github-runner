@@ -44,6 +44,7 @@ export interface Ec2RunnerResourceOperations {
 
   create(runnerParameters: RunnerInputParameters): Promise<Ec2RunnerCreateResult>;
   terminate(instanceId: string): Promise<void>;
+  terminateMany?(instanceIds: string[]): Promise<string[]>;
   tag(instanceId: string, tags: Tag[]): Promise<void>;
   untag(instanceId: string, tags: Tag[]): Promise<void>;
 }
@@ -76,7 +77,8 @@ export function createEc2RunnerClient(ec2Client: EC2Client): Ec2RunnerClient {
                 ...constructTagFilters({ environment }),
               ],
               NextToken: nextToken,
-              MaxResults: 100,
+              // MaxResults counts scanned instances, not matches, so small pages mean many mostly empty calls.
+              MaxResults: 500,
             }),
             { abortSignal: signal },
           );
@@ -86,6 +88,8 @@ export function createEc2RunnerClient(ec2Client: EC2Client): Ec2RunnerClient {
       create: (runnerParameters) =>
         runWithRequestSignal(signal, () => createEc2Runner(ec2Client, runnerParameters, signal)),
       terminate: (instanceId) => runWithRequestSignal(signal, () => terminateEc2Runner(ec2Client, instanceId, signal)),
+      terminateMany: (instanceIds) =>
+        runWithRequestSignal(signal, () => terminateEc2Runners(ec2Client, instanceIds, signal)),
       tag: (instanceId, tags) => runWithRequestSignal(signal, () => tagEc2Runner(ec2Client, instanceId, tags, signal)),
       untag: (instanceId, tags) =>
         runWithRequestSignal(signal, () => untagEc2Runner(ec2Client, instanceId, tags, signal)),
@@ -209,6 +213,44 @@ async function terminateEc2Runner(
   logger.debug(`Runner '${instanceId}' will be terminated.`);
   await ec2Client.send(new TerminateInstancesCommand({ InstanceIds: [instanceId] }), { abortSignal: signal });
   logger.debug(`Runner ${instanceId} has been terminated.`);
+}
+
+// TerminateInstances takes up to 1000 IDs, and AWS recommends smaller batches.
+const TERMINATE_BATCH_SIZE = 100;
+
+async function terminateEc2Runners(
+  ec2Client: EC2Client,
+  instanceIds: string[],
+  signal: AbortSignal | undefined,
+): Promise<string[]> {
+  const failed: string[] = [];
+  for (let i = 0; i < instanceIds.length; i += TERMINATE_BATCH_SIZE) {
+    failed.push(...(await terminateEc2Batch(ec2Client, instanceIds.slice(i, i + TERMINATE_BATCH_SIZE), signal)));
+  }
+  return failed;
+}
+
+// One bad ID fails the whole call, so split until it is alone; a throttled call is not split, that only adds calls.
+async function terminateEc2Batch(
+  ec2Client: EC2Client,
+  instanceIds: string[],
+  signal: AbortSignal | undefined,
+): Promise<string[]> {
+  try {
+    await ec2Client.send(new TerminateInstancesCommand({ InstanceIds: instanceIds }), { abortSignal: signal });
+    logger.debug(`Runners terminated: ${instanceIds.join(', ')}`);
+    return [];
+  } catch (error) {
+    if (instanceIds.length === 1 || (error instanceof Error && error.name === 'RequestLimitExceeded')) {
+      logger.error(`Failed to terminate runners: ${instanceIds.join(', ')}`, { error });
+      return instanceIds;
+    }
+    const middle = Math.ceil(instanceIds.length / 2);
+    return [
+      ...(await terminateEc2Batch(ec2Client, instanceIds.slice(0, middle), signal)),
+      ...(await terminateEc2Batch(ec2Client, instanceIds.slice(middle), signal)),
+    ];
+  }
 }
 
 async function tagEc2Runner(

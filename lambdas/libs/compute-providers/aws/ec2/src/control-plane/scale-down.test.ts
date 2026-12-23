@@ -28,6 +28,15 @@ describe('Scale down runners', () => {
     expect(mockTagRunner).toHaveBeenCalledWith('i-runner', [{ Key: 'ghr:github_runner_id', Value: '42' }]);
   });
 
+  it('terminates many instances through the EC2 operations when they support it', async () => {
+    expect(capability.terminateMany).toBeUndefined();
+    const terminateMany = vi.fn<NonNullable<Ec2RunnerResourceOperations['terminateMany']>>();
+    terminateMany.mockResolvedValue(['i-2']);
+    const batching = createEc2ScaleDownCapability({ ...ec2Operations, terminateMany });
+    await expect(batching.terminateMany!(['i-1', 'i-2'])).resolves.toEqual(['i-2']);
+    expect(terminateMany).toHaveBeenCalledWith(['i-1', 'i-2']);
+  });
+
   const endpoints = ['https://api.github.com', 'https://github.enterprise.something', 'https://companyname.ghe.com'];
 
   describe.each(endpoints)('for %s', () => {
